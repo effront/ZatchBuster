@@ -9,8 +9,10 @@ RUN case "$TARGETARCH" in \
     esac && \
     curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" \
       -o /tmp/zig.tar.xz && \
-    tar xJf /tmp/zig.tar.xz --strip-components=1 -C /usr/local && \
+    mkdir -p /opt/zig && \
+    tar xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig && \
     rm /tmp/zig.tar.xz
+ENV PATH="/opt/zig:${PATH}"
 WORKDIR /src
 COPY build.zig ./
 COPY src/ src/
