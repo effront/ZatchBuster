@@ -8,6 +8,9 @@ const http_engine = @import("net/http_engine.zig");
 const pool_mod = @import("net/pool.zig");
 const matcher_mod = @import("filters/matcher.zig");
 const output_mod = @import("output.zig");
+const calibrator_mod = @import("calibrator.zig");
+const checkpoint_mod = @import("checkpoint.zig");
+const recursion_mod = @import("recursion.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -72,6 +75,9 @@ const WorkerContext = struct {
     pool_mutex: *std.Thread.Mutex,
     throttle_mutex: *std.Thread.Mutex,
     add_slash: bool,
+    calibration: *const calibrator_mod.CalibrationResult,
+    recursion_queue: ?*recursion_mod.RecursionQueue,
+    current_depth: u16,
 };
 
 fn workerFn(ctx: *WorkerContext) void {
@@ -197,12 +203,20 @@ fn workerFn(ctx: *WorkerContext) void {
                 .duration_ns = duration_ns,
             };
 
-            if (ctx.matcher.shouldKeep(&result)) {
+            if (ctx.calibration.isSoft404(resp.status, resp.body.len, resp.word_count, resp.line_count)) {
+                ctx.fuzz_stats.addFiltered();
+            } else if (ctx.matcher.shouldKeep(&result)) {
                 ctx.fuzz_stats.addMatch();
                 ctx.output_mutex.lock();
                 ctx.output_writer.writeResult(&result) catch {};
                 ctx.output_writer.flush() catch {};
                 ctx.output_mutex.unlock();
+
+                if (ctx.recursion_queue) |rq| {
+                    if (recursion_mod.RecursionQueue.isDirectoryResponse(resp.status, result_url, resp.location orelse "")) {
+                        _ = rq.enqueue(result_url, ctx.current_depth) catch {};
+                    }
+                }
             } else {
                 ctx.fuzz_stats.addFiltered();
             }
@@ -387,6 +401,49 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
     var pool_mutex = std.Thread.Mutex{};
     var throttle_mutex = std.Thread.Mutex{};
 
+    checkpoint_mod.installSignalHandler(&fuzz_stats);
+
+    var checkpoint = checkpoint_mod.Checkpoint.init(allocator, config.resume_path, &fuzz_stats);
+
+    if (config.resume_path.len > 0) {
+        if (checkpoint_mod.Checkpoint.load(allocator, config.resume_path)) |loaded| {
+            var data = loaded;
+            defer checkpoint_mod.Checkpoint.freeData(allocator, &data);
+            if (data.wordlist_offset > 0) {
+                wl.resumeFrom(data.wordlist_offset);
+                if (!config.quiet and !config.silent) {
+                    stderr.print("  Resuming from offset {d} ({d} requests done)\n", .{ data.wordlist_offset, data.requests_sent }) catch {};
+                }
+            }
+        } else |_| {
+            if (!config.quiet and !config.silent) {
+                stderr.writeAll("  No resume file found, starting fresh\n") catch {};
+            }
+        }
+    }
+
+    const calibration = blk: {
+        if (!config.no_calibrate) {
+            if (!config.quiet and !config.silent) {
+                stderr.writeAll("  Calibrating soft-404 detection...\n") catch {};
+            }
+            break :blk calibrator_mod.calibrate(&pool, &tmpl, &pool_mutex, 6);
+        }
+        break :blk calibrator_mod.CalibrationResult.noWildcard();
+    };
+
+    if (!config.quiet and !config.silent and calibration.is_wildcard) {
+        stderr.writeAll("  Wildcard detected! Soft-404 filter active.\n") catch {};
+    }
+
+    var recursion_queue: ?recursion_mod.RecursionQueue = if (config.recursive)
+        recursion_mod.RecursionQueue.init(allocator, config.depth)
+    else
+        null;
+    defer {
+        if (recursion_queue) |*rq| rq.deinit();
+    }
+
     var progress_bar = progress_mod.ProgressBar.init(&fuzz_stats, config.quiet or config.silent);
     _ = progress_bar.start() catch {};
 
@@ -420,6 +477,9 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         .pool_mutex = &pool_mutex,
         .throttle_mutex = &throttle_mutex,
         .add_slash = config.add_slash,
+        .calibration = &calibration,
+        .recursion_queue = if (recursion_queue) |*rq| rq else null,
+        .current_depth = 0,
     };
 
     var threads: [256]std.Thread = undefined;
@@ -436,8 +496,47 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         threads[i].join();
     }
 
+    if (fuzz_stats.isDone() and !config.recursive) {
+        // Normal completion or Ctrl+C
+    } else if (recursion_queue != null) {
+        while (recursion_queue.?.dequeue()) |entry| {
+            if (fuzz_stats.isDone()) break;
+            if (!config.quiet and !config.silent) {
+                stderr.print("\n  Recursing into: {s} (depth {d})\n", .{ entry.path, entry.depth }) catch {};
+            }
+            wl.reset();
+            ctx.base_path = entry.path;
+            ctx.current_depth = entry.depth;
+
+            for (0..thread_count) |i| {
+                threads[i] = std.Thread.spawn(.{}, workerFn, .{&ctx}) catch break;
+            }
+            for (0..thread_count) |i| {
+                threads[i].join();
+            }
+        }
+    }
+
+    const interrupted = fuzz_stats.isDone();
     fuzz_stats.markDone();
     progress_bar.stop();
+
+    if (interrupted) {
+        checkpoint.save(.{
+            .url = config.url,
+            .wordlist_path = config.wordlist_path,
+            .mode = "dir",
+            .wordlist_offset = wl.currentOffset(),
+            .requests_sent = fuzz_stats.snapshot().sent,
+            .matches_found = fuzz_stats.snapshot().matches,
+            .errors = fuzz_stats.snapshot().errors,
+            .extensions = config.extensions.items,
+            .timestamp = std.time.timestamp(),
+        }) catch {};
+        if (!config.quiet and !config.silent) {
+            stderr.print("\n  Interrupted! Resume with --resume\n", .{}) catch {};
+        }
+    }
 
     const snap = fuzz_stats.snapshot();
     try out_writer.writeFooter(.{

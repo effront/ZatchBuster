@@ -32,6 +32,9 @@ pub fn build(b: *std.Build) void {
         "src/output.zig",
         "src/net/http_engine.zig",
         "src/net/pool.zig",
+        "src/calibrator.zig",
+        "src/recursion.zig",
+        "src/checkpoint.zig",
     };
 
     for (test_sources) |src| {

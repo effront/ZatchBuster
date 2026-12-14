@@ -1,13 +1,16 @@
 FROM alpine:3.21 AS build
 RUN apk add --no-cache curl xz
 ARG TARGETARCH
+ARG ZIG_VERSION=0.14.1
 RUN case "$TARGETARCH" in \
       amd64) ZIG_ARCH=x86_64 ;; \
       arm64) ZIG_ARCH=aarch64 ;; \
       *) echo "unsupported: $TARGETARCH" && exit 1 ;; \
     esac && \
-    curl -fsSL "https://ziglang.org/download/0.14.1/zig-linux-${ZIG_ARCH}-0.14.1.tar.xz" \
-      | tar xJ --strip-components=1 -C /usr/local
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz" \
+      -o /tmp/zig.tar.xz && \
+    tar xJf /tmp/zig.tar.xz --strip-components=1 -C /usr/local && \
+    rm /tmp/zig.tar.xz
 WORKDIR /src
 COPY build.zig ./
 COPY src/ src/
