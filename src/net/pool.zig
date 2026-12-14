@@ -3,6 +3,7 @@ const posix = std.posix;
 const net = std.net;
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const tls_mod = @import("tls.zig");
 
 const DEFAULT_MAX_SLOTS: u16 = 256;
 
@@ -14,6 +15,7 @@ pub const SlotState = enum(u8) {
 
 pub const Slot = struct {
     stream: ?posix.socket_t,
+    tls_stream: ?*tls_mod.TlsStream = null,
     state: SlotState,
     requests_on_conn: u16,
     index: u16,
@@ -24,6 +26,7 @@ pub const PoolConfig = struct {
     target_host: []const u8,
     target_port: u16,
     use_tls: bool = false,
+    insecure: bool = true,
     timeout_ms: u32 = 5000,
 };
 
@@ -34,6 +37,7 @@ pub const ConnPool = struct {
     config: PoolConfig,
     resolved_addr: net.Address,
     allocator: Allocator,
+    ca_bundle: ?tls_mod.CaBundle = null,
 
     pub const InitError = error{
         OutOfMemory,
@@ -54,11 +58,17 @@ pub const ConnPool = struct {
             const idx: u16 = @intCast(i);
             slots[i] = .{
                 .stream = null,
+                .tls_stream = null,
                 .state = .free,
                 .requests_on_conn = 0,
                 .index = idx,
             };
             free_stack[i] = idx;
+        }
+
+        var ca_bundle: ?tls_mod.CaBundle = null;
+        if (config.use_tls and !config.insecure) {
+            ca_bundle = tls_mod.CaBundle.initSystem(allocator) catch null;
         }
 
         return .{
@@ -68,15 +78,24 @@ pub const ConnPool = struct {
             .config = config,
             .resolved_addr = addr,
             .allocator = allocator,
+            .ca_bundle = ca_bundle,
         };
     }
 
     pub fn deinit(self: *ConnPool) void {
         for (self.slots) |*slot| {
-            if (slot.stream) |fd| {
+            if (slot.tls_stream) |tls_s| {
+                tls_s.close();
+                self.allocator.destroy(tls_s);
+                slot.tls_stream = null;
+                slot.stream = null;
+            } else if (slot.stream) |fd| {
                 posix.close(fd);
                 slot.stream = null;
             }
+        }
+        if (self.ca_bundle) |*ca| {
+            ca.deinit(self.allocator);
         }
         self.allocator.free(self.slots);
         self.allocator.free(self.free_stack);
@@ -102,7 +121,12 @@ pub const ConnPool = struct {
     }
 
     pub fn connect(self: *ConnPool, slot: *Slot) !void {
-        if (slot.stream) |old_fd| {
+        if (slot.tls_stream) |old_tls| {
+            old_tls.close();
+            self.allocator.destroy(old_tls);
+            slot.tls_stream = null;
+            slot.stream = null;
+        } else if (slot.stream) |old_fd| {
             posix.close(old_fd);
             slot.stream = null;
         }
@@ -119,6 +143,20 @@ pub const ConnPool = struct {
 
         try posix.connect(sock, &self.resolved_addr.any, self.resolved_addr.getOsSockLen());
 
+        if (self.config.use_tls) {
+            const tcp_stream = net.Stream{ .handle = sock };
+            const tls_ptr = try self.allocator.create(tls_mod.TlsStream);
+            errdefer self.allocator.destroy(tls_ptr);
+
+            const ca_ptr: ?*const tls_mod.CaBundle = if (self.ca_bundle) |*ca| ca else null;
+            tls_ptr.* = if (self.config.insecure)
+                try tls_mod.connectInsecure(tcp_stream)
+            else
+                try tls_mod.connect(tcp_stream, self.config.target_host, ca_ptr);
+
+            slot.tls_stream = tls_ptr;
+        }
+
         slot.stream = sock;
         slot.state = .connected;
         slot.requests_on_conn = 0;
@@ -128,6 +166,10 @@ pub const ConnPool = struct {
 
     pub fn sendAll(self: *ConnPool, slot: *Slot, data: []const u8) IoError!void {
         _ = self;
+        if (slot.tls_stream) |tls_s| {
+            tls_s.writeAll(data) catch return error.NotConnected;
+            return;
+        }
         const fd = slot.stream orelse return error.NotConnected;
         var sent: usize = 0;
         while (sent < data.len) {
@@ -142,6 +184,21 @@ pub const ConnPool = struct {
 
     pub fn recvResponse(self: *ConnPool, slot: *Slot, buf: []u8) IoError!usize {
         _ = self;
+        if (slot.tls_stream) |tls_s| {
+            var total: usize = 0;
+            while (total < buf.len) {
+                if (tls_s.eof()) break;
+                const n = tls_s.read(buf[total..]) catch {
+                    if (total > 0 and responseComplete(buf[0..total]))
+                        return total;
+                    return error.NotConnected;
+                };
+                if (n == 0) break;
+                total += n;
+                if (responseComplete(buf[0..total])) return total;
+            }
+            return total;
+        }
         const fd = slot.stream orelse return error.NotConnected;
         var total: usize = 0;
 
@@ -164,8 +221,12 @@ pub const ConnPool = struct {
     }
 
     pub fn closeSlot(self: *ConnPool, slot: *Slot) void {
-        _ = self;
-        if (slot.stream) |fd| {
+        if (slot.tls_stream) |tls_s| {
+            tls_s.close();
+            self.allocator.destroy(tls_s);
+            slot.tls_stream = null;
+            slot.stream = null;
+        } else if (slot.stream) |fd| {
             posix.close(fd);
             slot.stream = null;
         }
@@ -282,6 +343,37 @@ test "acquire and release cycle" {
 
     pool.release(s2);
     try std.testing.expectEqual(@as(u32, 0), pool.activeCount());
+}
+
+test "pool init with TLS config" {
+    const allocator = std.testing.allocator;
+    var pool = try ConnPool.init(allocator, .{
+        .target_host = "127.0.0.1",
+        .target_port = 443,
+        .use_tls = true,
+        .insecure = true,
+        .max_slots = 4,
+    });
+    defer pool.deinit();
+
+    try std.testing.expect(pool.config.use_tls);
+    try std.testing.expect(pool.config.insecure);
+    try std.testing.expect(pool.ca_bundle == null);
+    try std.testing.expectEqual(@as(u32, 4), pool.free_count);
+}
+
+test "slot tls_stream defaults to null" {
+    const allocator = std.testing.allocator;
+    var pool = try ConnPool.init(allocator, .{
+        .target_host = "127.0.0.1",
+        .target_port = 80,
+        .max_slots = 2,
+    });
+    defer pool.deinit();
+
+    const slot = pool.acquire().?;
+    try std.testing.expect(slot.tls_stream == null);
+    pool.release(slot);
 }
 
 test "responseComplete with content-length" {

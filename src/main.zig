@@ -11,6 +11,8 @@ const output_mod = @import("output.zig");
 const calibrator_mod = @import("calibrator.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const recursion_mod = @import("recursion.zig");
+const vhost_mod = @import("vhost.zig");
+const fuzz_mod = @import("modes/fuzz.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -78,7 +80,16 @@ const WorkerContext = struct {
     calibration: *const calibrator_mod.CalibrationResult,
     recursion_queue: ?*recursion_mod.RecursionQueue,
     current_depth: u16,
+    follow_redirects: bool,
+    discover_backup: bool,
+    is_fuzz_mode: bool,
+    fuzz_url_template: []const u8,
+    host: []const u8,
 };
+
+fn isRedirectStatus(status: u16) bool {
+    return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+}
 
 fn workerFn(ctx: *WorkerContext) void {
     var request_buf: [65536]u8 = undefined;
@@ -99,14 +110,17 @@ fn workerFn(ctx: *WorkerContext) void {
 
             var word_len: usize = entry.word.len;
             @memcpy(word_buf[0..word_len], entry.word);
-            if (entry.extension) |ext| {
-                word_buf[word_len] = '.';
-                @memcpy(word_buf[word_len + 1 ..][0..ext.len], ext);
-                word_len += 1 + ext.len;
-            }
-            if (ctx.add_slash) {
-                word_buf[word_len] = '/';
-                word_len += 1;
+
+            if (!ctx.is_fuzz_mode) {
+                if (entry.extension) |ext| {
+                    word_buf[word_len] = '.';
+                    @memcpy(word_buf[word_len + 1 ..][0..ext.len], ext);
+                    word_len += 1 + ext.len;
+                }
+                if (ctx.add_slash) {
+                    word_buf[word_len] = '/';
+                    word_len += 1;
+                }
             }
             const full_word = word_buf[0..word_len];
 
@@ -167,7 +181,7 @@ fn workerFn(ctx: *WorkerContext) void {
             ctx.fuzz_stats.addBytes(recv_len);
 
             const raw = response_buf[0..recv_len];
-            const resp = http_engine.HttpResponse.parse(raw) catch {
+            var resp = http_engine.HttpResponse.parse(raw) catch {
                 ctx.fuzz_stats.addError();
                 ctx.pool_mutex.lock();
                 ctx.pool.release(slot);
@@ -176,6 +190,29 @@ fn workerFn(ctx: *WorkerContext) void {
             };
 
             ctx.fuzz_stats.recordStatus(resp.status);
+
+            // Follow redirects before releasing the slot
+            if (ctx.follow_redirects) {
+                var redir_count: u8 = 0;
+                while (redir_count < 10 and isRedirectStatus(resp.status)) : (redir_count += 1) {
+                    const loc = resp.location orelse break;
+                    if (loc.len == 0 or loc[0] != '/') break;
+
+                    const redir_req = vhost_mod.buildRawRequest(
+                        &request_buf,
+                        "GET",
+                        loc,
+                        ctx.host,
+                        &.{},
+                    );
+
+                    ctx.pool.sendAll(slot, redir_req) catch break;
+                    const redir_recv = ctx.pool.recvResponse(slot, &response_buf) catch break;
+                    if (redir_recv == 0) break;
+
+                    resp = http_engine.HttpResponse.parse(response_buf[0..redir_recv]) catch break;
+                }
+            }
 
             {
                 ctx.pool_mutex.lock();
@@ -189,8 +226,12 @@ fn workerFn(ctx: *WorkerContext) void {
             }
 
             var url_buf: [4096]u8 = undefined;
-            const url_len = buildUrl(&url_buf, ctx.base_url, ctx.base_path, full_word);
-            const result_url = url_buf[0..url_len];
+            const result_url = if (ctx.is_fuzz_mode) blk: {
+                break :blk fuzz_mod.replaceFuzz(ctx.fuzz_url_template, full_word, &url_buf) orelse ctx.fuzz_url_template;
+            } else blk: {
+                const url_len = buildUrl(&url_buf, ctx.base_url, ctx.base_path, full_word);
+                break :blk url_buf[0..url_len];
+            };
 
             const result = matcher_mod.FuzzResult{
                 .url = result_url,
@@ -217,6 +258,10 @@ fn workerFn(ctx: *WorkerContext) void {
                         _ = rq.enqueue(result_url, ctx.current_depth) catch {};
                     }
                 }
+
+                if (ctx.discover_backup and !ctx.is_fuzz_mode) {
+                    probeBackups(ctx, full_word);
+                }
             } else {
                 ctx.fuzz_stats.addFiltered();
             }
@@ -224,6 +269,116 @@ fn workerFn(ctx: *WorkerContext) void {
 
         if (batch.sleep_ns > 0) {
             std.time.sleep(batch.sleep_ns);
+        }
+    }
+}
+
+fn probeBackups(ctx: *WorkerContext, word: []const u8) void {
+    const backup_exts = [_][]const u8{ ".bak", ".old", ".swp", ".tmp", ".orig", ".backup", ".save", ".bkp", "~", ".copy" };
+    var req_buf: [65536]u8 = undefined;
+    var resp_buf: [1048576]u8 = undefined;
+
+    for (backup_exts) |ext| {
+        var bk_buf: [2048]u8 = undefined;
+        if (word.len + ext.len > bk_buf.len) continue;
+
+        @memcpy(bk_buf[0..word.len], word);
+        @memcpy(bk_buf[word.len..][0..ext.len], ext);
+        const backup_word = bk_buf[0 .. word.len + ext.len];
+
+        const request_data = ctx.tmpl.patch(backup_word, &req_buf);
+        ctx.fuzz_stats.addSent(1);
+
+        const slot = blk: {
+            ctx.pool_mutex.lock();
+            defer ctx.pool_mutex.unlock();
+            break :blk ctx.pool.acquire() orelse {
+                ctx.fuzz_stats.addError();
+                continue;
+            };
+        };
+
+        if (slot.state != .connected) {
+            ctx.pool.connect(slot) catch {
+                ctx.fuzz_stats.addError();
+                ctx.pool_mutex.lock();
+                ctx.pool.closeSlot(slot);
+                ctx.pool.release(slot);
+                ctx.pool_mutex.unlock();
+                continue;
+            };
+        }
+
+        ctx.pool.sendAll(slot, request_data) catch {
+            ctx.fuzz_stats.addError();
+            ctx.pool_mutex.lock();
+            ctx.pool.closeSlot(slot);
+            ctx.pool.release(slot);
+            ctx.pool_mutex.unlock();
+            continue;
+        };
+
+        const recv_len = ctx.pool.recvResponse(slot, &resp_buf) catch {
+            ctx.fuzz_stats.addError();
+            ctx.pool_mutex.lock();
+            ctx.pool.closeSlot(slot);
+            ctx.pool.release(slot);
+            ctx.pool_mutex.unlock();
+            continue;
+        };
+
+        if (recv_len == 0) {
+            ctx.pool_mutex.lock();
+            ctx.pool.closeSlot(slot);
+            ctx.pool.release(slot);
+            ctx.pool_mutex.unlock();
+            continue;
+        }
+
+        const parsed = http_engine.HttpResponse.parse(resp_buf[0..recv_len]) catch {
+            ctx.pool_mutex.lock();
+            ctx.pool.release(slot);
+            ctx.pool_mutex.unlock();
+            continue;
+        };
+
+        ctx.fuzz_stats.recordStatus(parsed.status);
+
+        {
+            ctx.pool_mutex.lock();
+            defer ctx.pool_mutex.unlock();
+            if (!parsed.keep_alive) {
+                ctx.pool.closeSlot(slot);
+            } else {
+                slot.requests_on_conn += 1;
+            }
+            ctx.pool.release(slot);
+        }
+
+        if (ctx.calibration.isSoft404(parsed.status, parsed.body.len, parsed.word_count, parsed.line_count)) {
+            continue;
+        }
+
+        var url_buf: [4096]u8 = undefined;
+        const url_len = buildUrl(&url_buf, ctx.base_url, ctx.base_path, backup_word);
+
+        const bk_result = matcher_mod.FuzzResult{
+            .url = url_buf[0..url_len],
+            .status = parsed.status,
+            .size = parsed.body.len,
+            .words = parsed.word_count,
+            .lines = parsed.line_count,
+            .content_type = parsed.content_type orelse "",
+            .redirect_url = parsed.location orelse "",
+            .duration_ns = 0,
+        };
+
+        if (ctx.matcher.shouldKeep(&bk_result)) {
+            ctx.fuzz_stats.addMatch();
+            ctx.output_mutex.lock();
+            ctx.output_writer.writeResult(&bk_result) catch {};
+            ctx.output_writer.flush() catch {};
+            ctx.output_mutex.unlock();
         }
     }
 }
@@ -271,6 +426,8 @@ pub fn main() !void {
 
     switch (config.mode) {
         .dir => try runDirMode(allocator, &config),
+        .vhost => try runVHostMode(allocator, &config),
+        .fuzz => try runFuzzMode(allocator, &config),
         else => {
             stderr.print("error: mode '{s}' not yet implemented\n", .{@tagName(config.mode)}) catch {};
             std.process.exit(1);
@@ -286,7 +443,13 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         std.process.exit(1);
     };
 
-    var wl = wordlist_mod.Wordlist.init(allocator, config.wordlist_path, config.extensions.items) catch {
+    const is_fuzz = config.mode == .fuzz;
+
+    var wl = wordlist_mod.Wordlist.init(
+        allocator,
+        config.wordlist_path,
+        if (is_fuzz) &.{} else config.extensions.items,
+    ) catch {
         stderr.writeAll("error: failed to load wordlist\n") catch {};
         std.process.exit(1);
     };
@@ -307,7 +470,7 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
     }
 
     var fuzz_path_buf: [4096]u8 = undefined;
-    const fuzz_path = blk: {
+    const fuzz_path = if (is_fuzz) url_parts.path else blk: {
         const p = url_parts.path;
         var len: usize = 0;
         @memcpy(fuzz_path_buf[0..p.len], p);
@@ -358,6 +521,7 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         .target_host = url_parts.host,
         .target_port = url_parts.port,
         .use_tls = url_parts.use_tls,
+        .insecure = config.insecure,
         .timeout_ms = config.timeout_ms,
         .max_slots = @min(@as(u16, config.threads) *| 4, 1024),
     }) catch {
@@ -423,7 +587,7 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
     }
 
     const calibration = blk: {
-        if (!config.no_calibrate) {
+        if (!config.no_calibrate and !is_fuzz) {
             if (!config.quiet and !config.silent) {
                 stderr.writeAll("  Calibrating soft-404 detection...\n") catch {};
             }
@@ -436,7 +600,8 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         stderr.writeAll("  Wildcard detected! Soft-404 filter active.\n") catch {};
     }
 
-    var recursion_queue: ?recursion_mod.RecursionQueue = if (config.recursive)
+    const use_recursion = config.recursive and !is_fuzz;
+    var recursion_queue: ?recursion_mod.RecursionQueue = if (use_recursion)
         recursion_mod.RecursionQueue.init(allocator, config.depth)
     else
         null;
@@ -476,27 +641,32 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         .output_mutex = &output_mutex,
         .pool_mutex = &pool_mutex,
         .throttle_mutex = &throttle_mutex,
-        .add_slash = config.add_slash,
+        .add_slash = if (is_fuzz) false else config.add_slash,
         .calibration = &calibration,
         .recursion_queue = if (recursion_queue) |*rq| rq else null,
         .current_depth = 0,
+        .follow_redirects = config.follow_redirects,
+        .discover_backup = if (is_fuzz) false else config.discover_backup,
+        .is_fuzz_mode = is_fuzz,
+        .fuzz_url_template = config.url,
+        .host = url_parts.host,
     };
 
     var threads: [256]std.Thread = undefined;
     const thread_count: usize = @min(config.threads, 256);
 
-    for (0..thread_count) |i| {
-        threads[i] = std.Thread.spawn(.{}, workerFn, .{&ctx}) catch {
-            stderr.print("warning: could not spawn worker thread {d}\n", .{i}) catch {};
+    for (0..thread_count) |ti| {
+        threads[ti] = std.Thread.spawn(.{}, workerFn, .{&ctx}) catch {
+            stderr.print("warning: could not spawn worker thread {d}\n", .{ti}) catch {};
             break;
         };
     }
 
-    for (0..thread_count) |i| {
-        threads[i].join();
+    for (0..thread_count) |ti| {
+        threads[ti].join();
     }
 
-    if (fuzz_stats.isDone() and !config.recursive) {
+    if (fuzz_stats.isDone() and !use_recursion) {
         // Normal completion or Ctrl+C
     } else if (recursion_queue != null) {
         while (recursion_queue.?.dequeue()) |entry| {
@@ -508,11 +678,11 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
             ctx.base_path = entry.path;
             ctx.current_depth = entry.depth;
 
-            for (0..thread_count) |i| {
-                threads[i] = std.Thread.spawn(.{}, workerFn, .{&ctx}) catch break;
+            for (0..thread_count) |ti| {
+                threads[ti] = std.Thread.spawn(.{}, workerFn, .{&ctx}) catch break;
             }
-            for (0..thread_count) |i| {
-                threads[i].join();
+            for (0..thread_count) |ti| {
+                threads[ti].join();
             }
         }
     }
@@ -525,7 +695,7 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         checkpoint.save(.{
             .url = config.url,
             .wordlist_path = config.wordlist_path,
-            .mode = "dir",
+            .mode = @tagName(config.mode),
             .wordlist_offset = wl.currentOffset(),
             .requests_sent = fuzz_stats.snapshot().sent,
             .matches_found = fuzz_stats.snapshot().matches,
@@ -547,4 +717,314 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         .duration_ms = @intFromFloat(snap.elapsed_secs * 1000.0),
     });
     try out_writer.flush();
+}
+
+fn runVHostMode(allocator: Allocator, config: *cli.Config) !void {
+    const stderr = std.io.getStdErr().writer();
+
+    const url_parts = parseUrl(config.url) orelse {
+        stderr.writeAll("error: invalid URL format\n") catch {};
+        std.process.exit(1);
+    };
+
+    var wl = wordlist_mod.Wordlist.init(allocator, config.wordlist_path, &.{}) catch {
+        stderr.writeAll("error: failed to load wordlist\n") catch {};
+        std.process.exit(1);
+    };
+    defer wl.deinit();
+
+    if (config.shuffle) wl.enableShuffle(config.seed);
+
+    const total = wl.totalRequests();
+    if (!config.quiet and !config.silent) {
+        cli.printConfigSummary(config, stderr);
+        stderr.print("  Requests: {d}\n\n", .{total}) catch {};
+    }
+
+    var host_tmpl_buf: [4096]u8 = undefined;
+    const host_template = blk: {
+        for (config.headers.items) |h| {
+            if (h.len > 6 and (h[0] == 'H' or h[0] == 'h') and
+                (h[1] == 'o' or h[1] == 'O') and
+                (h[2] == 's' or h[2] == 'S') and
+                (h[3] == 't' or h[3] == 'T') and h[4] == ':')
+            {
+                const val = std.mem.trim(u8, h[5..], " ");
+                break :blk val;
+            }
+        }
+        const len = std.fmt.bufPrint(&host_tmpl_buf, "FUZZ.{s}", .{url_parts.host}) catch url_parts.host;
+        break :blk len;
+    };
+
+    var pool = pool_mod.ConnPool.init(allocator, .{
+        .target_host = url_parts.host,
+        .target_port = url_parts.port,
+        .use_tls = url_parts.use_tls,
+        .insecure = config.insecure,
+        .timeout_ms = config.timeout_ms,
+        .max_slots = @min(@as(u16, config.threads) *| 4, 1024),
+    }) catch {
+        stderr.writeAll("error: failed to initialize connection pool\n") catch {};
+        std.process.exit(1);
+    };
+    defer pool.deinit();
+
+    var pool_mutex = std.Thread.Mutex{};
+
+    if (!config.quiet and !config.silent) {
+        stderr.writeAll("  Getting VHost baseline...\n") catch {};
+    }
+
+    const baseline = vhost_mod.getBaseline(
+        &pool,
+        config.method,
+        url_parts.path,
+        url_parts.host,
+        &.{},
+        &pool_mutex,
+    ) orelse blk: {
+        stderr.writeAll("warning: could not get baseline, all responses will be shown\n") catch {};
+        break :blk vhost_mod.VHostBaseline{ .status = 0, .size = 0, .words = 0, .lines = 0 };
+    };
+
+    if (!config.quiet and !config.silent) {
+        stderr.print("  Baseline: {d} / {d}B / {d}W / {d}L\n\n", .{
+            baseline.status, baseline.size, baseline.words, baseline.lines,
+        }) catch {};
+    }
+
+    var fuzz_stats = stats_mod.FuzzStats.init(total);
+    var throttle = throttle_mod.Throttle.init(config.rate);
+    var output_mutex = std.Thread.Mutex{};
+    var throttle_mutex = std.Thread.Mutex{};
+
+    checkpoint_mod.installSignalHandler(&fuzz_stats);
+
+    var out_writer = output_mod.OutputWriter.init(
+        allocator,
+        config.output_path,
+        switch (config.output_format) {
+            .normal => .normal,
+            .json => .json,
+            .ndjson => .ndjson,
+            .csv => .csv,
+        },
+    ) catch {
+        stderr.writeAll("error: failed to open output file\n") catch {};
+        std.process.exit(1);
+    };
+    defer out_writer.deinit();
+    try out_writer.writeHeader();
+
+    var progress_bar = progress_mod.ProgressBar.init(&fuzz_stats, config.quiet or config.silent);
+    _ = progress_bar.start() catch {};
+
+    const VHostWorkerCtx = struct {
+        wl: *wordlist_mod.Wordlist,
+        pool: *pool_mod.ConnPool,
+        fuzz_stats: *stats_mod.FuzzStats,
+        throttle: *throttle_mod.Throttle,
+        output_writer: *output_mod.OutputWriter,
+        baseline: *const vhost_mod.VHostBaseline,
+        host_template: []const u8,
+        method: []const u8,
+        path: []const u8,
+        host: []const u8,
+        output_mutex: *std.Thread.Mutex,
+        pool_mutex: *std.Thread.Mutex,
+        throttle_mutex: *std.Thread.Mutex,
+    };
+
+    var vctx = VHostWorkerCtx{
+        .wl = &wl,
+        .pool = &pool,
+        .fuzz_stats = &fuzz_stats,
+        .throttle = &throttle,
+        .output_writer = &out_writer,
+        .baseline = &baseline,
+        .host_template = host_template,
+        .method = config.method,
+        .path = url_parts.path,
+        .host = url_parts.host,
+        .output_mutex = &output_mutex,
+        .pool_mutex = &pool_mutex,
+        .throttle_mutex = &throttle_mutex,
+    };
+
+    const vhostWorkerFn = struct {
+        fn run(ctx: *VHostWorkerCtx) void {
+            var request_buf: [65536]u8 = undefined;
+            var response_buf: [1048576]u8 = undefined;
+            var host_buf: [4096]u8 = undefined;
+
+            while (!ctx.fuzz_stats.isDone()) {
+                const batch_val = blk: {
+                    ctx.throttle_mutex.lock();
+                    defer ctx.throttle_mutex.unlock();
+                    break :blk ctx.throttle.nextBatch();
+                };
+                var vi: u64 = 0;
+                while (vi < batch_val.count) : (vi += 1) {
+                    const entry = ctx.wl.nextWord() orelse return;
+                    const word = entry.word;
+
+                    const vhost = vhost_mod.buildHostHeader(word, ctx.host_template, &host_buf);
+                    const start_ns = std.time.nanoTimestamp();
+
+                    const req_data = vhost_mod.buildRawRequest(
+                        &request_buf,
+                        ctx.method,
+                        ctx.path,
+                        vhost,
+                        &.{},
+                    );
+                    if (req_data.len == 0) {
+                        ctx.fuzz_stats.addError();
+                        continue;
+                    }
+
+                    ctx.fuzz_stats.addSent(1);
+
+                    const slot = blk: {
+                        ctx.pool_mutex.lock();
+                        defer ctx.pool_mutex.unlock();
+                        break :blk ctx.pool.acquire() orelse {
+                            ctx.fuzz_stats.addError();
+                            continue;
+                        };
+                    };
+
+                    if (slot.state != .connected) {
+                        ctx.pool.connect(slot) catch {
+                            ctx.fuzz_stats.addError();
+                            ctx.pool_mutex.lock();
+                            ctx.pool.closeSlot(slot);
+                            ctx.pool.release(slot);
+                            ctx.pool_mutex.unlock();
+                            continue;
+                        };
+                    }
+
+                    ctx.pool.sendAll(slot, req_data) catch {
+                        ctx.fuzz_stats.addError();
+                        ctx.pool_mutex.lock();
+                        ctx.pool.closeSlot(slot);
+                        ctx.pool.release(slot);
+                        ctx.pool_mutex.unlock();
+                        continue;
+                    };
+
+                    const recv_len = ctx.pool.recvResponse(slot, &response_buf) catch {
+                        ctx.fuzz_stats.addError();
+                        ctx.pool_mutex.lock();
+                        ctx.pool.closeSlot(slot);
+                        ctx.pool.release(slot);
+                        ctx.pool_mutex.unlock();
+                        continue;
+                    };
+
+                    if (recv_len == 0) {
+                        ctx.fuzz_stats.addError();
+                        ctx.pool_mutex.lock();
+                        ctx.pool.closeSlot(slot);
+                        ctx.pool.release(slot);
+                        ctx.pool_mutex.unlock();
+                        continue;
+                    }
+
+                    const end_ns = std.time.nanoTimestamp();
+                    const duration_ns: u64 = @intCast(@max(end_ns - start_ns, 0));
+                    ctx.fuzz_stats.addRecv(1);
+                    ctx.fuzz_stats.addBytes(recv_len);
+
+                    const resp = http_engine.HttpResponse.parse(response_buf[0..recv_len]) catch {
+                        ctx.fuzz_stats.addError();
+                        ctx.pool_mutex.lock();
+                        ctx.pool.release(slot);
+                        ctx.pool_mutex.unlock();
+                        continue;
+                    };
+
+                    ctx.fuzz_stats.recordStatus(resp.status);
+
+                    {
+                        ctx.pool_mutex.lock();
+                        defer ctx.pool_mutex.unlock();
+                        if (!resp.keep_alive) {
+                            ctx.pool.closeSlot(slot);
+                        } else {
+                            slot.requests_on_conn += 1;
+                        }
+                        ctx.pool.release(slot);
+                    }
+
+                    if (ctx.baseline.isDifferent(resp.status, resp.body.len, resp.word_count, resp.line_count)) {
+                        ctx.fuzz_stats.addMatch();
+                        const result = matcher_mod.FuzzResult{
+                            .url = vhost,
+                            .status = resp.status,
+                            .size = resp.body.len,
+                            .words = resp.word_count,
+                            .lines = resp.line_count,
+                            .content_type = resp.content_type orelse "",
+                            .redirect_url = resp.location orelse "",
+                            .duration_ns = duration_ns,
+                        };
+                        ctx.output_mutex.lock();
+                        ctx.output_writer.writeResult(&result) catch {};
+                        ctx.output_writer.flush() catch {};
+                        ctx.output_mutex.unlock();
+                    } else {
+                        ctx.fuzz_stats.addFiltered();
+                    }
+                }
+                if (batch_val.sleep_ns > 0) std.time.sleep(batch_val.sleep_ns);
+            }
+        }
+    }.run;
+
+    var threads: [256]std.Thread = undefined;
+    const thread_count: usize = @min(config.threads, 256);
+
+    for (0..thread_count) |ti| {
+        threads[ti] = std.Thread.spawn(.{}, vhostWorkerFn, .{&vctx}) catch break;
+    }
+    for (0..thread_count) |ti| {
+        threads[ti].join();
+    }
+
+    fuzz_stats.markDone();
+    progress_bar.stop();
+
+    const snap = fuzz_stats.snapshot();
+    try out_writer.writeFooter(.{
+        .requests_sent = snap.sent,
+        .matches_found = snap.matches,
+        .filtered = snap.filtered,
+        .errors = snap.errors,
+        .duration_ms = @intFromFloat(snap.elapsed_secs * 1000.0),
+    });
+    try out_writer.flush();
+}
+
+fn runFuzzMode(allocator: Allocator, config: *cli.Config) !void {
+    const stderr = std.io.getStdErr().writer();
+
+    if (!fuzz_mod.validateFuzzKeyword(config.url, config.headers.items, config.post_data)) {
+        stderr.writeAll("error: FUZZ keyword not found in URL, headers or POST data\n") catch {};
+        std.process.exit(1);
+    }
+
+    const placements = fuzz_mod.detectFuzzPlacements(config.url, config.headers.items, config.post_data);
+    if (!config.quiet and !config.silent) {
+        stderr.writeAll("  FUZZ locations: ") catch {};
+        for (0..placements.count) |pi| {
+            if (pi > 0) stderr.writeAll(", ") catch {};
+            stderr.print("{s}", .{@tagName(placements.locations[pi])}) catch {};
+        }
+        stderr.writeAll("\n") catch {};
+    }
+
+    try runDirMode(allocator, config);
 }
