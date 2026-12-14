@@ -154,6 +154,14 @@ pub const Wordlist = struct {
         self.cursor.store(index, .monotonic);
     }
 
+    pub fn currentOffset(self: *const Wordlist) u64 {
+        return self.cursor.load(.monotonic);
+    }
+
+    pub fn reset(self: *Wordlist) void {
+        self.cursor.store(0, .monotonic);
+    }
+
     pub fn nextWord(self: *Wordlist) ?WordEntry {
         const total = self.totalRequests();
         while (true) {

@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 
 pub const Mode = enum {
     dir,
@@ -297,7 +297,15 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
 
             // Resume
         } else if (std.mem.eql(u8, arg, "--resume")) {
-            config.resume_path = args.next() orelse return ParseError.MissingArgValue;
+            if (args.next()) |val| {
+                if (val.len > 0 and val[0] == '-') {
+                    config.resume_path = "zb-resume.json";
+                } else {
+                    config.resume_path = val;
+                }
+            } else {
+                config.resume_path = "zb-resume.json";
+            }
 
             // DNS
         } else if (std.mem.eql(u8, arg, "--resolvers")) {
