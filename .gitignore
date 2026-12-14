@@ -1,0 +1,22 @@
+# Zig build artifacts
+zig-out/
+zig-cache/
+.zig-cache/
+*.o
+*.d
+*.bin
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# ZB runtime
+zb-resume.json
+
+/devdocs/
