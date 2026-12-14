@@ -284,7 +284,7 @@ fn probeBackups(ctx: *WorkerContext, word: []const u8) void {
 
         @memcpy(bk_buf[0..word.len], word);
         @memcpy(bk_buf[word.len..][0..ext.len], ext);
-        const backup_word = bk_buf[0..word.len + ext.len];
+        const backup_word = bk_buf[0 .. word.len + ext.len];
 
         const request_data = ctx.tmpl.patch(backup_word, &req_buf);
         ctx.fuzz_stats.addSent(1);
