@@ -31,7 +31,7 @@ pub const TlsStream = struct {
     }
 
     pub fn close(self: *TlsStream) void {
-        self.client.writeEnd(self.tcp, "", true) catch {};
+        _ = self.client.writeEnd(self.tcp, "", true) catch 0;
         self.tcp.close();
     }
 };

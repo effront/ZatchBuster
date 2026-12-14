@@ -59,9 +59,9 @@
 +---------------------------------------------------------------------------+
 |  WEB CONTENT & API                                                        |
 |  [x] dir             -- Directory & file busting with extension lists     |
-|  [ ] recursive (-r)  -- Auto-queue discovered directories up to depth N   |
-|  [ ] vhost           -- Virtual Host discovery via Host header mutation   |
-|  [ ] fuzz            -- Generic FUZZ keyword in URL, headers, or body     |
+|  [x] recursive (-r)  -- Auto-queue discovered directories up to depth N   |
+|  [x] vhost           -- Virtual Host discovery via Host header mutation   |
+|  [x] fuzz            -- Generic FUZZ keyword in URL, headers, or body     |
 |                                                                           |
 |  DNS ENUMERATION                                                          |
 |  [ ] dns             -- Raw UDP packet engine (RFC 1035, no getaddrinfo)  |
@@ -69,7 +69,7 @@
 |  [ ] multi-resolver  -- Round-robin across custom DNS resolver pools      |
 |                                                                           |
 |  FILTERING & CALIBRATION                                                  |
-|  [ ] auto-calibrate  -- Pre-flight random probes to block Soft-404s       |
+|  [x] auto-calibrate  -- Pre-flight random probes to block Soft-404s       |
 |  [ ] wildcard-dns    -- Automatic detection & suppression of wildcard IPs |
 |  [x] matchers/filters-- Status (-mc/-fc), Size (-ms/-fs), Words, Lines    |
 +---------------------------------------------------------------------------+
@@ -102,7 +102,7 @@
 |  io_uring HTTP & DNS ENGINE (Linux kernel >= 5.6)                         |
 +---------------------------------------------------------------------------+
 |  Ring size: 8192 SQEs                                                     |
-|  Slot pool: 4096 persistent connections with O(1) free-stack alloc        |
+|  Slot pool: 256 persistent connections with O(1) free-stack alloc         |
 |  Keep-Alive: Reuses TLS/TCP sockets across hundreds of HTTP requests      |
 |  Template Patch: Modifies only FUZZ slice & Content-Length in-place       |
 |  Rate control: 256-bucket sliding window token-bucket (WAF-friendly)      |
@@ -235,7 +235,7 @@ zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 |  Randomization       |  BlackRock cipher (Feistel network permutation)    |
 |  Rate Control        |  256-bucket sliding window token-bucket            |
 |  Plugins             |  Comptime inline response extractors               |
-|  Output              |  Normal, JSON, NDJSON, CSV, HTML                   |
+|  Output              |  Normal, JSON, NDJSON, CSV                         |
 |  Binary              |  100% static, < 5MB, zero external dependencies    |
 +======================+====================================================+
 ```
@@ -469,11 +469,11 @@ zig fmt src/ build.zig
 |       |  JSON/NDJSON/CSV output, BlackRock,      |          |
 |       |  sharding, static build, CI/CD           |          |
 +-------+------------------------------------------+----------+
-|   2   |  Intelligence: Auto Soft-404 calibrator, |  PLAN    |
+|   2   |  Intelligence: Auto Soft-404 calibrator, |  DONE    |
 |       |  recursive dir scanning, Ctrl+C resume,  |  v0.2.0  |
 |       |  --follow-redirects, backup discovery    |          |
 +-------+------------------------------------------+----------+
-|   3   |  Modes: VHost enumeration, generic FUZZ  |  PLAN    |
+|   3   |  Modes: VHost enumeration, generic FUZZ  |  DONE    |
 |       |  keyword (headers/POST), native Zig TLS  |  v0.3.0  |
 +-------+------------------------------------------+----------+
 |   4   |  DNS & Scale: Raw UDP DNS engine (RFC    |  PLAN    |
