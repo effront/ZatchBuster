@@ -168,20 +168,20 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
             printUsage();
             return ParseError.MissingMode;
 
-        // Target
+            // Target
         } else if (std.mem.eql(u8, arg, "-u")) {
             config.url = args.next() orelse return ParseError.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "-d")) {
             config.domain = args.next() orelse return ParseError.MissingArgValue;
 
-        // Input
+            // Input
         } else if (std.mem.eql(u8, arg, "-w")) {
             config.wordlist_path = args.next() orelse return ParseError.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "-x")) {
             const val = args.next() orelse return ParseError.MissingArgValue;
             try parseCommaSeparatedStr(&config.extensions, val);
 
-        // HTTP
+            // HTTP
         } else if (std.mem.eql(u8, arg, "-X")) {
             config.method = args.next() orelse return ParseError.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "-H")) {
@@ -207,7 +207,7 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
         } else if (std.mem.eql(u8, arg, "--proxy")) {
             config.proxy = args.next() orelse return ParseError.MissingArgValue;
 
-        // Scanning
+            // Scanning
         } else if (std.mem.eql(u8, arg, "-t")) {
             const val = args.next() orelse return ParseError.MissingArgValue;
             const t = std.fmt.parseInt(u16, val, 10) catch return ParseError.InvalidThreads;
@@ -227,7 +227,7 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
         } else if (std.mem.eql(u8, arg, "--force-recursion")) {
             config.force_recursion = true;
 
-        // Rate
+            // Rate
         } else if (std.mem.eql(u8, arg, "--rate")) {
             const val = args.next() orelse return ParseError.MissingArgValue;
             config.rate = std.fmt.parseInt(u64, val, 10) catch return ParseError.InvalidRate;
@@ -236,7 +236,7 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
         } else if (std.mem.eql(u8, arg, "--auto-bail")) {
             config.auto_bail = true;
 
-        // Matchers
+            // Matchers
         } else if (std.mem.eql(u8, arg, "-mc")) {
             const val = args.next() orelse return ParseError.MissingArgValue;
             try parseStatusCodes(&config.match_codes, val);
@@ -264,11 +264,11 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
         } else if (std.mem.eql(u8, arg, "--filter-regex")) {
             config.filter_regex = args.next() orelse return ParseError.MissingArgValue;
 
-        // Detection
+            // Detection
         } else if (std.mem.eql(u8, arg, "-sC")) {
             config.extractors_enabled = true;
 
-        // Output
+            // Output
         } else if (std.mem.eql(u8, arg, "-o")) {
             config.output_path = args.next() orelse return ParseError.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "-of")) {
@@ -281,7 +281,7 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
         } else if (std.mem.eql(u8, arg, "--no-color") or std.mem.eql(u8, arg, "-nc")) {
             config.no_color = true;
 
-        // Distributed
+            // Distributed
         } else if (std.mem.eql(u8, arg, "--shard")) {
             const val = args.next() orelse return ParseError.MissingArgValue;
             const slash = std.mem.indexOfScalar(u8, val, '/') orelse return ParseError.InvalidShard;
@@ -295,17 +295,17 @@ pub fn parse(allocator: std.mem.Allocator) (ParseError || std.mem.Allocator.Erro
             const val = args.next() orelse return ParseError.MissingArgValue;
             config.seed = std.fmt.parseInt(u64, val, 10) catch return ParseError.InvalidSeed;
 
-        // Resume
+            // Resume
         } else if (std.mem.eql(u8, arg, "--resume")) {
             config.resume_path = args.next() orelse return ParseError.MissingArgValue;
 
-        // DNS
+            // DNS
         } else if (std.mem.eql(u8, arg, "--resolvers")) {
             config.resolvers = args.next() orelse return ParseError.MissingArgValue;
         } else if (std.mem.eql(u8, arg, "--dns-type")) {
             config.dns_type = args.next() orelse return ParseError.MissingArgValue;
 
-        // Unknown
+            // Unknown
         } else if (arg.len > 0 and arg[0] == '-') {
             return ParseError.UnknownFlag;
         }
