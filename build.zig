@@ -35,6 +35,9 @@ pub fn build(b: *std.Build) void {
         "src/calibrator.zig",
         "src/recursion.zig",
         "src/checkpoint.zig",
+        "src/vhost.zig",
+        "src/modes/fuzz.zig",
+        "src/net/tls.zig",
     };
 
     for (test_sources) |src| {
