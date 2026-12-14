@@ -59,18 +59,18 @@
 +---------------------------------------------------------------------------+
 |  WEB CONTENT & API                                                        |
 |  [x] dir             -- Directory & file busting with extension lists     |
-|  [x] recursive (-r)  -- Auto-queue discovered directories up to depth N   |
-|  [x] vhost           -- Virtual Host discovery via Host header mutation   |
-|  [x] fuzz            -- Generic FUZZ keyword in URL, headers, or body     |
+|  [ ] recursive (-r)  -- Auto-queue discovered directories up to depth N   |
+|  [ ] vhost           -- Virtual Host discovery via Host header mutation   |
+|  [ ] fuzz            -- Generic FUZZ keyword in URL, headers, or body     |
 |                                                                           |
 |  DNS ENUMERATION                                                          |
-|  [x] dns             -- Raw UDP packet engine (RFC 1035, no getaddrinfo)  |
-|  [x] records         -- Native A, AAAA, CNAME, TXT record resolution      |
-|  [x] multi-resolver  -- Round-robin across custom DNS resolver pools      |
+|  [ ] dns             -- Raw UDP packet engine (RFC 1035, no getaddrinfo)  |
+|  [ ] records         -- Native A, AAAA, CNAME, TXT record resolution      |
+|  [ ] multi-resolver  -- Round-robin across custom DNS resolver pools      |
 |                                                                           |
 |  FILTERING & CALIBRATION                                                  |
-|  [x] auto-calibrate  -- Pre-flight random probes to block Soft-404s       |
-|  [x] wildcard-dns    -- Automatic detection & suppression of wildcard IPs |
+|  [ ] auto-calibrate  -- Pre-flight random probes to block Soft-404s       |
+|  [ ] wildcard-dns    -- Automatic detection & suppression of wildcard IPs |
 |  [x] matchers/filters-- Status (-mc/-fc), Size (-ms/-fs), Words, Lines    |
 +---------------------------------------------------------------------------+
 ```
@@ -83,11 +83,11 @@
 ```
 +---------------------------------------------------------------------------+
 |  COMPTIME PLUGINS (-sC) -- Zero-cost inline response analysis             |
-|  [x] http-title       -- Extract <title> from matched HTML responses      |
-|  [x] js-endpoints     -- Scrape relative API paths (/api/v1/...) from JS  |
-|  [x] secret-scanner   -- Fast automata scan for AWS keys, JWTs, API tokens|
-|  [x] tech-fingerprint -- Identify server/framework from headers & body    |
-|  [x] openapi-detect   -- Flag exposed Swagger / OpenAPI specs             |
+|  [ ] http-title       -- Extract <title> from matched HTML responses      |
+|  [ ] js-endpoints     -- Scrape relative API paths (/api/v1/...) from JS  |
+|  [ ] secret-scanner   -- Fast automata scan for AWS keys, JWTs, API tokens|
+|  [ ] tech-fingerprint -- Identify server/framework from headers & body    |
+|  [ ] openapi-detect   -- Flag exposed Swagger / OpenAPI specs             |
 |  [x] redirect-track   -- Capture Location targets on 301/302/307/308      |
 +---------------------------------------------------------------------------+
 ```
@@ -107,6 +107,9 @@
 |  Template Patch: Modifies only FUZZ slice & Content-Length in-place       |
 |  Rate control: 256-bucket sliding window token-bucket (WAF-friendly)      |
 |  Fallback: Auto-detects kernel support, falls back to poll()/kqueue       |
++---------------------------------------------------------------------------+
+|  Phase 1: TCP/epoll connection pool with Keep-Alive                       |
+|  Phase 4: Full io_uring SQE ring upgrade                                  |
 +---------------------------------------------------------------------------+
 ```
 
@@ -145,7 +148,7 @@ curl -sSL https://raw.githubusercontent.com/effront/ZatchBuster/main/install.sh 
 brew tap effront/tap && brew install zb
 
 # Or via Docker
-docker run --rm ghcr.io/effront/zb dir -u https://target.com -w wordlist.txt
+docker run --rm ghcr.io/effront/zatchbuster dir -u https://target.com -w wordlist.txt
 ```
 
 ### Build from source
@@ -160,7 +163,7 @@ zig build -Doptimize=ReleaseSafe
 
 ```bash
 # Directory and file busting with extensions
-./zig-out/bin/zb dir -u https://target.com -w common.txt -x php,html,json,bak
+zb dir -u https://target.com -w common.txt -x php,html,json,bak
 
 # Recursive directory discovery (depth 3) with auto-calibration
 zb dir -u https://target.com -w raft-medium.txt -r --depth 3
@@ -172,7 +175,9 @@ zb vhost -u https://10.10.10.1 -H "Host: FUZZ.target.com" -w subdomains.txt
 zb dns -d target.com -w subdomains-top1m.txt --resolvers 1.1.1.1,8.8.8.8
 
 # Generic API fuzzing (POST JSON body)
-zb fuzz -u https://api.target.com/v1/login -X POST   -H "Content-Type: application/json"   -d '{"username":"admin","code":"FUZZ"}' -w pins.txt -fc 401
+zb fuzz -u https://api.target.com/v1/login -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","code":"FUZZ"}' -w pins.txt -fc 401
 ```
 
 ### Sample output
@@ -292,30 +297,39 @@ zig build -Dtarget=x86_64-windows -Doptimize=ReleaseSafe
 ```text
 ZatchBuster/
 ├── build.zig                 # Build system (static, cross-compile)
-├── Dockerfile                # Multi-stage Alpine build, non-root runtime
-├── install.sh                # Auto-detect arch/OS installer script
+├── Dockerfile                # Multi-stage build, scratch runtime
 ├── src/
-│   ├── main.zig              # Entry point, signal handling (Ctrl+C), orchestration
-│   ├── cli.zig               # Argument parser (dir, vhost, dns, fuzz modes)
+│   ├── main.zig              # Entry point, signal handling, orchestration
+│   ├── cli.zig               # Argument parser (~60 flags, 4 modes)
 │   ├── wordlist.zig          # Zero-copy mmap wordlist reader + BlackRock shuffle
-│   ├── calibrator.zig        # Pre-flight Soft-404 & Wildcard DNS detector
+│   ├── blackrock.zig         # 6-round Feistel cipher for wordlist permutation
 │   ├── throttle.zig          # Rate limiter: 256-bucket sliding window
-│   ├── stats.zig             # Atomic counters + lock-free snapshot
-│   ├── progress.zig          # Native ANSI progress bar UI thread
-│   ├── recursion.zig         # Lock-free directory recursion queue
+│   ├── stats.zig             # Lock-free atomic counters + snapshot
+│   ├── progress.zig          # ANSI progress bar on dedicated UI thread
 │   ├── output.zig            # Writers: Normal, JSON, NDJSON, CSV
+│   ├── calibrator.zig        # Pre-flight Soft-404 & Wildcard DNS detector (planned)
+│   ├── recursion.zig         # Lock-free directory recursion queue (planned)
 │   ├── net/
-│   │   ├── uring_pool.zig    # io_uring connection & UDP slot pool (O(1))
-│   │   ├── tls_client.zig    # Native Zig TLS wrapper with Keep-Alive state
 │   │   ├── http_engine.zig   # HTTP/1.1 template patcher & response parser
-│   │   └── dns_engine.zig    # Raw UDP DNS packet builder & parser
+│   │   ├── pool.zig          # TCP connection pool with O(1) LIFO alloc
+│   │   ├── uring_pool.zig    # io_uring connection & UDP slot pool (planned)
+│   │   ├── tls_client.zig    # Native Zig TLS wrapper (planned)
+│   │   └── dns_engine.zig    # Raw UDP DNS packet builder & parser (planned)
+│   ├── filters/
+│   │   └── matcher.zig       # Match/filter pipeline (status, size, words, lines)
 │   └── plugins/
-│       ├── registry.zig      # Comptime inline plugin dispatcher
-│       ├── http_title.zig    # Extract <title> from HTML responses
-│       ├── js_endpoints.zig  # Extract API routes from JS/HTML bodies
-│       └── secrets.zig       # Fast token/key scanner on matched responses
-└── test/
-    └── integration_test.zig  # Local mock HTTP/DNS server tests
+│       ├── registry.zig      # Comptime inline plugin dispatcher (planned)
+│       ├── http_title.zig    # Extract <title> from HTML responses (planned)
+│       ├── js_endpoints.zig  # Extract API routes from JS/HTML bodies (planned)
+│       └── secrets.zig       # Fast token/key scanner (planned)
+├── test/
+│   └── integration_test.zig  # Local mock HTTP/DNS server tests (planned)
+└── .github/
+    └── workflows/
+        ├── ci.yml            # Format, test, multi-arch build, TruffleHog
+        ├── security-scan.yml # Semgrep + TruffleHog + weekly schedule
+        ├── release.yml       # Multi-arch tar.gz + .deb + GitHub Release
+        └── docker.yml        # Multi-platform GHCR image
 ```
 
 ---
@@ -329,9 +343,8 @@ Native terminal progress bar running on a dedicated UI thread, zero locks on the
 ```
 
 *   Worker threads increment `requests_sent`, `matches_found`, and `errors` via `std.atomic.Value.fetchAdd`.
-*   UI thread polls `snapshot()` every 250ms (4 Hz) and renders via `
-` + ANSI clear-to-EOL.
-*   Pressing `Ctrl+C` cleanly signals workers to flush output and writes `zatchbuster-resume.json` with the exact `mmap` byte offset.
+*   UI thread polls `snapshot()` every 250ms (4 Hz) and renders via `\r` + ANSI clear-to-EOL.
+*   Pressing `Ctrl+C` cleanly signals workers to flush output and writes `zb-resume.json` with the exact `mmap` byte offset.
 
 ---
 
@@ -450,21 +463,22 @@ zig fmt src/ build.zig
 +=======+==========================================+==========+
 | PHASE |  SCOPE                                   |  STATUS  |
 +=======+==========================================+==========+
-|   1   |  Core: mmap wordlist, HTTP/1.1 Keep-     |  PLAN    |
+|   1   |  Core: mmap wordlist, HTTP/1.1 Keep-     |   MVP    |
 |       |  Alive, template patching, dir mode,     |  v0.1.0  |
-|       |  ANSI progress bar, static build         |          |
+|       |  ANSI progress bar, match/filter,        |          |
+|       |  JSON/NDJSON/CSV output, BlackRock,      |          |
+|       |  sharding, static build, CI/CD           |          |
 +-------+------------------------------------------+----------+
 |   2   |  Intelligence: Auto Soft-404 calibrator, |  PLAN    |
-|       |  status/size/word/line filters,          |  v0.2.0  |
-|       |  extension lists (-x), JSON/NDJSON out   |          |
+|       |  recursive dir scanning, Ctrl+C resume,  |  v0.2.0  |
+|       |  --follow-redirects, backup discovery    |          |
 +-------+------------------------------------------+----------+
 |   3   |  Modes: VHost enumeration, generic FUZZ  |  PLAN    |
-|       |  keyword (headers/POST), recursive dir   |  v0.3.0  |
-|       |  scanning with depth control             |          |
+|       |  keyword (headers/POST), native Zig TLS  |  v0.3.0  |
 +-------+------------------------------------------+----------+
 |   4   |  DNS & Scale: Raw UDP DNS engine (RFC    |  PLAN    |
 |       |  1035), wildcard DNS auto-filter,        |  v0.4.0  |
-|       |  BlackRock shuffle, --resume, --shard    |          |
+|       |  io_uring SQE ring, --proxy support      |          |
 +-------+------------------------------------------+----------+
 |   5   |  Plugins: Comptime response extractors   |  PLAN    |
 |       |  (JS endpoints, secrets, tech detect),   |  v0.5.0  |

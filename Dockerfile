@@ -14,5 +14,7 @@ COPY src/ src/
 RUN zig build -Doptimize=ReleaseSafe
 
 FROM scratch
+COPY --from=build /etc/passwd /etc/passwd
 COPY --from=build /src/zig-out/bin/zb /zb
+USER nobody
 ENTRYPOINT ["/zb"]
