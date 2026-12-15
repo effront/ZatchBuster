@@ -1339,9 +1339,33 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
                         continue;
                     }
 
-                    // Check wildcard filter (IP + TTL match)
+                    // Check wildcard filter (IP + TTL match) and bogon IPs
                     for (resp.answerSlice()) |rec| {
                         const data = rec.dataSlice();
+
+                        // Filter bogon IPs (resolver-blocked domains return 0.0.0.0 or 127.x.x.x)
+                        if (rec.rtype == 1 and data.len == 4) {
+                            if ((data[0] == 0 and data[1] == 0 and data[2] == 0 and data[3] == 0) or
+                                data[0] == 127)
+                            {
+                                ctx.fuzz_stats.addFiltered();
+                                continue;
+                            }
+                        }
+                        if (rec.rtype == 28 and data.len == 16) {
+                            var all_zero = true;
+                            for (data) |b| {
+                                if (b != 0) {
+                                    all_zero = false;
+                                    break;
+                                }
+                            }
+                            if (all_zero) {
+                                ctx.fuzz_stats.addFiltered();
+                                continue;
+                            }
+                        }
+
                         var is_wildcard = false;
                         for (0..ctx.wildcard_count) |wi| {
                             const wip = ctx.wildcard_ips[wi][0..ctx.wildcard_ip_lens[wi]];
