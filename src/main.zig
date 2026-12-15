@@ -1344,23 +1344,16 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
                         const data = rec.dataSlice();
 
                         // Filter bogon IPs (resolver-blocked domains return 0.0.0.0 or 127.x.x.x)
-                        if (rec.rtype == 1 and data.len == 4) {
-                            if ((data[0] == 0 and data[1] == 0 and data[2] == 0 and data[3] == 0) or
-                                data[0] == 127)
+                        if (rec.rtype == 1) {
+                            if (std.mem.eql(u8, data, "0.0.0.0") or
+                                std.mem.startsWith(u8, data, "127."))
                             {
                                 ctx.fuzz_stats.addFiltered();
                                 continue;
                             }
                         }
-                        if (rec.rtype == 28 and data.len == 16) {
-                            var all_zero = true;
-                            for (data) |b| {
-                                if (b != 0) {
-                                    all_zero = false;
-                                    break;
-                                }
-                            }
-                            if (all_zero) {
+                        if (rec.rtype == 28) {
+                            if (std.mem.eql(u8, data, "0:0:0:0:0:0:0:0")) {
                                 ctx.fuzz_stats.addFiltered();
                                 continue;
                             }
