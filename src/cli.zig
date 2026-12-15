@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const version = "0.4.0";
+pub const version = "0.4.1";
 
 pub const Mode = enum {
     dir,
