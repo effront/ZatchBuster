@@ -28,6 +28,7 @@ pub const PoolConfig = struct {
     use_tls: bool = false,
     insecure: bool = true,
     timeout_ms: u32 = 5000,
+    proxy: []const u8 = "",
 };
 
 pub const ConnPool = struct {
@@ -36,6 +37,7 @@ pub const ConnPool = struct {
     free_count: u32,
     config: PoolConfig,
     resolved_addr: net.Address,
+    proxy_addr: ?net.Address = null,
     allocator: Allocator,
     ca_bundle: ?tls_mod.CaBundle = null,
 
@@ -47,6 +49,13 @@ pub const ConnPool = struct {
     pub fn init(allocator: Allocator, config: PoolConfig) InitError!ConnPool {
         const addr = resolveAddress(allocator, config.target_host, config.target_port) catch
             return InitError.AddressResolutionFailed;
+
+        var proxy_addr: ?net.Address = null;
+        if (config.proxy.len > 0) {
+            const parsed = parseProxyUrl(config.proxy);
+            proxy_addr = resolveAddress(allocator, parsed.host, parsed.port) catch
+                return InitError.AddressResolutionFailed;
+        }
 
         const slots = allocator.alloc(Slot, config.max_slots) catch return InitError.OutOfMemory;
         const free_stack = allocator.alloc(u16, config.max_slots) catch {
@@ -77,6 +86,7 @@ pub const ConnPool = struct {
             .free_count = config.max_slots,
             .config = config,
             .resolved_addr = addr,
+            .proxy_addr = proxy_addr,
             .allocator = allocator,
             .ca_bundle = ca_bundle,
         };
@@ -131,8 +141,10 @@ pub const ConnPool = struct {
             slot.stream = null;
         }
 
+        const connect_addr = self.proxy_addr orelse self.resolved_addr;
+
         const sock = try posix.socket(
-            self.resolved_addr.any.family,
+            connect_addr.any.family,
             posix.SOCK.STREAM | posix.SOCK.CLOEXEC,
             posix.IPPROTO.TCP,
         );
@@ -141,7 +153,11 @@ pub const ConnPool = struct {
         setSocketTimeout(sock, self.config.timeout_ms);
         setTcpNodelay(sock);
 
-        try posix.connect(sock, &self.resolved_addr.any, self.resolved_addr.getOsSockLen());
+        try posix.connect(sock, &connect_addr.any, connect_addr.getOsSockLen());
+
+        if (self.proxy_addr != null) {
+            try self.proxyConnect(sock);
+        }
 
         if (self.config.use_tls) {
             const tcp_stream = net.Stream{ .handle = sock };
@@ -160,6 +176,37 @@ pub const ConnPool = struct {
         slot.stream = sock;
         slot.state = .connected;
         slot.requests_on_conn = 0;
+    }
+
+    fn proxyConnect(self: *ConnPool, sock: posix.socket_t) !void {
+        var buf: [512]u8 = undefined;
+        const req = std.fmt.bufPrint(&buf, "CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n\r\n", .{
+            self.config.target_host,
+            self.config.target_port,
+            self.config.target_host,
+            self.config.target_port,
+        }) catch return error.NotConnected;
+
+        var sent: usize = 0;
+        while (sent < req.len) {
+            const n = posix.send(sock, req[sent..], 0) catch return error.NotConnected;
+            if (n == 0) return error.NotConnected;
+            sent += n;
+        }
+
+        var resp: [1024]u8 = undefined;
+        var total: usize = 0;
+        while (total < resp.len) {
+            const n = posix.recv(sock, resp[total..], 0) catch return error.NotConnected;
+            if (n == 0) return error.NotConnected;
+            total += n;
+            if (mem.indexOf(u8, resp[0..total], "\r\n\r\n") != null) break;
+        }
+
+        if (total < 12) return error.NotConnected;
+        // HTTP/1.x 200
+        if (!mem.startsWith(u8, resp[0..total], "HTTP/1.")) return error.NotConnected;
+        if (resp[9] != '2' or resp[10] != '0' or resp[11] != '0') return error.NotConnected;
     }
 
     pub const IoError = posix.SendError || posix.RecvFromError || error{NotConnected};
@@ -238,6 +285,29 @@ pub const ConnPool = struct {
         return @as(u32, self.config.max_slots) - self.free_count;
     }
 };
+
+const ProxyParts = struct {
+    host: []const u8,
+    port: u16,
+};
+
+fn parseProxyUrl(proxy: []const u8) ProxyParts {
+    var rest = proxy;
+    if (mem.startsWith(u8, rest, "http://")) {
+        rest = rest[7..];
+    } else if (mem.startsWith(u8, rest, "https://")) {
+        rest = rest[8..];
+    }
+    // Strip trailing slash
+    if (rest.len > 0 and rest[rest.len - 1] == '/') {
+        rest = rest[0 .. rest.len - 1];
+    }
+    if (mem.indexOfScalar(u8, rest, ':')) |colon| {
+        const port = std.fmt.parseInt(u16, rest[colon + 1 ..], 10) catch 8080;
+        return .{ .host = rest[0..colon], .port = port };
+    }
+    return .{ .host = rest, .port = 8080 };
+}
 
 fn resolveAddress(allocator: Allocator, host: []const u8, port: u16) !net.Address {
     return net.Address.resolveIp(host, port) catch {
@@ -390,4 +460,43 @@ test "asciiIndexOf case insensitive" {
     try std.testing.expect(asciiIndexOf("Content-Length: 42", "content-length") != null);
     try std.testing.expect(asciiIndexOf("CONTENT-LENGTH: 42", "content-length") != null);
     try std.testing.expect(asciiIndexOf("X-Custom: foo", "content-length") == null);
+}
+
+test "parseProxyUrl with http scheme" {
+    const p = parseProxyUrl("http://127.0.0.1:8080");
+    try std.testing.expectEqualStrings("127.0.0.1", p.host);
+    try std.testing.expectEqual(@as(u16, 8080), p.port);
+}
+
+test "parseProxyUrl bare host:port" {
+    const p = parseProxyUrl("proxy.local:3128");
+    try std.testing.expectEqualStrings("proxy.local", p.host);
+    try std.testing.expectEqual(@as(u16, 3128), p.port);
+}
+
+test "parseProxyUrl default port" {
+    const p = parseProxyUrl("http://burp.local");
+    try std.testing.expectEqualStrings("burp.local", p.host);
+    try std.testing.expectEqual(@as(u16, 8080), p.port);
+}
+
+test "parseProxyUrl trailing slash" {
+    const p = parseProxyUrl("http://127.0.0.1:8081/");
+    try std.testing.expectEqualStrings("127.0.0.1", p.host);
+    try std.testing.expectEqual(@as(u16, 8081), p.port);
+}
+
+test "pool init with proxy" {
+    const allocator = std.testing.allocator;
+    var pool = try ConnPool.init(allocator, .{
+        .target_host = "127.0.0.1",
+        .target_port = 443,
+        .use_tls = true,
+        .proxy = "http://127.0.0.1:8080",
+        .max_slots = 2,
+    });
+    defer pool.deinit();
+
+    try std.testing.expect(pool.proxy_addr != null);
+    try std.testing.expectEqual(@as(u32, 2), pool.free_count);
 }

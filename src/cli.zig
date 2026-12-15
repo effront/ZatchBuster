@@ -492,6 +492,10 @@ pub fn printConfigSummary(config: *const Config, writer: anytype) void {
     writer.print("  Wordlist: {s}\n", .{config.wordlist_path}) catch {};
     writer.print("  Threads: {d}\n", .{config.threads}) catch {};
 
+    if (config.proxy.len > 0) {
+        writer.print("  Proxy: {s}\n", .{config.proxy}) catch {};
+    }
+
     if (config.rate > 0) {
         writer.print("  Rate limit: {d} rps\n", .{config.rate}) catch {};
     }

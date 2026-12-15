@@ -547,11 +547,12 @@ zig fmt src/ build.zig
 +-------+------------------------------------------+----------+
 |   4   |  DNS & Scale: Raw UDP DNS engine (RFC    |  DONE    |
 |       |  1035), wildcard DNS auto-filter (IP+    |  v0.4.0  |
-|       |  TTL), auto-tune, auto-bail, checkpoint  |          |
+|       |  TTL), --proxy CONNECT tunnel, auto-     |          |
+|       |  tune, auto-bail, checkpoint/resume      |          |
 +-------+------------------------------------------+----------+
-|   5   |  Plugins: Comptime response extractors   |  PLAN    |
+|   5   |  Plugins & Engine: Comptime extractors   |  PLAN    |
 |       |  (JS endpoints, secrets, tech detect),   |  v0.5.0  |
-|       |  HTTP/2 multiplexing support             |          |
+|       |  io_uring SQE ring, HTTP/2 multiplexing  |          |
 +=======+==========================================+==========+
 ```
 

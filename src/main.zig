@@ -550,6 +550,7 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         .insecure = config.insecure,
         .timeout_ms = config.timeout_ms,
         .max_slots = @min(@as(u16, config.threads) *| 4, 1024),
+        .proxy = config.proxy,
     }) catch {
         stderr.writeAll("error: failed to initialize connection pool\n") catch {};
         std.process.exit(1);
@@ -794,6 +795,7 @@ fn runVHostMode(allocator: Allocator, config: *cli.Config) !void {
         .insecure = config.insecure,
         .timeout_ms = config.timeout_ms,
         .max_slots = @min(@as(u16, config.threads) *| 4, 1024),
+        .proxy = config.proxy,
     }) catch {
         stderr.writeAll("error: failed to initialize connection pool\n") catch {};
         std.process.exit(1);
