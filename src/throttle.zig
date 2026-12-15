@@ -103,6 +103,13 @@ pub const Throttle = struct {
         return @intFromFloat(@max(ns, 1000.0));
     }
 
+    pub fn adjustRate(self: *Throttle, new_rate: u64) void {
+        self.target_rate = new_rate;
+        self.enabled = new_rate > 0;
+        self.batch_size = if (new_rate == 0) 64.0 else @max(@as(f64, @floatFromInt(new_rate)) / 100.0, 1.0);
+        self.reset();
+    }
+
     fn reset(self: *Throttle) void {
         self.buckets = std.mem.zeroes([BUCKET_COUNT]u64);
         self.timestamps = std.mem.zeroes([BUCKET_COUNT]i128);

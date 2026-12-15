@@ -87,6 +87,10 @@ const WorkerContext = struct {
     is_fuzz_mode: bool,
     fuzz_url_template: []const u8,
     host: []const u8,
+    auto_bail: bool,
+    auto_tune: bool,
+    original_rate: u64,
+    last_tune_ns: std.atomic.Value(i64),
 };
 
 fn isRedirectStatus(status: u16) bool {
@@ -99,6 +103,29 @@ fn workerFn(ctx: *WorkerContext) void {
     var word_buf: [2048]u8 = undefined;
 
     while (!ctx.fuzz_stats.isDone()) {
+        if (ctx.auto_bail or ctx.auto_tune) {
+            const snap = ctx.fuzz_stats.snapshot();
+            if (ctx.auto_bail and snap.sent > 100 and snap.errors * 4 > snap.sent) {
+                ctx.fuzz_stats.markDone();
+                return;
+            }
+            if (ctx.auto_tune and ctx.original_rate > 0 and snap.sent > 50) {
+                const now_ms: i64 = @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000_000));
+                const last = ctx.last_tune_ns.load(.monotonic);
+                const cooldown_ms: i64 = @intCast(ctx.throttle.target_rate / 2 + 1);
+                if (now_ms - last > cooldown_ms) {
+                    if (ctx.last_tune_ns.cmpxchgStrong(last, now_ms, .monotonic, .monotonic) == null) {
+                        ctx.throttle_mutex.lock();
+                        if (snap.errors * 4 > snap.sent) {
+                            ctx.throttle.adjustRate(ctx.original_rate / 2);
+                        } else if (snap.errors * 10 < snap.sent and ctx.throttle.target_rate < ctx.original_rate) {
+                            ctx.throttle.adjustRate(ctx.original_rate);
+                        }
+                        ctx.throttle_mutex.unlock();
+                    }
+                }
+            }
+        }
         const batch = blk: {
             ctx.throttle_mutex.lock();
             defer ctx.throttle_mutex.unlock();
@@ -649,6 +676,10 @@ fn runDirMode(allocator: Allocator, config: *cli.Config) !void {
         .is_fuzz_mode = is_fuzz,
         .fuzz_url_template = config.url,
         .host = url_parts.host,
+        .auto_bail = config.auto_bail,
+        .auto_tune = config.auto_tune,
+        .original_rate = config.rate,
+        .last_tune_ns = std.atomic.Value(i64).init(0),
     };
 
     var threads: [256]std.Thread = undefined;
@@ -833,6 +864,10 @@ fn runVHostMode(allocator: Allocator, config: *cli.Config) !void {
         output_mutex: *std.Thread.Mutex,
         pool_mutex: *std.Thread.Mutex,
         throttle_mutex: *std.Thread.Mutex,
+        auto_bail: bool,
+        auto_tune: bool,
+        original_rate: u64,
+        last_tune_ns: std.atomic.Value(i64),
     };
 
     var vctx = VHostWorkerCtx{
@@ -849,6 +884,10 @@ fn runVHostMode(allocator: Allocator, config: *cli.Config) !void {
         .output_mutex = &output_mutex,
         .pool_mutex = &pool_mutex,
         .throttle_mutex = &throttle_mutex,
+        .auto_bail = config.auto_bail,
+        .auto_tune = config.auto_tune,
+        .original_rate = config.rate,
+        .last_tune_ns = std.atomic.Value(i64).init(0),
     };
 
     const vhostWorkerFn = struct {
@@ -858,6 +897,29 @@ fn runVHostMode(allocator: Allocator, config: *cli.Config) !void {
             var host_buf: [4096]u8 = undefined;
 
             while (!ctx.fuzz_stats.isDone()) {
+                if (ctx.auto_bail or ctx.auto_tune) {
+                    const snap = ctx.fuzz_stats.snapshot();
+                    if (ctx.auto_bail and snap.sent > 100 and snap.errors * 4 > snap.sent) {
+                        ctx.fuzz_stats.markDone();
+                        return;
+                    }
+                    if (ctx.auto_tune and ctx.original_rate > 0 and snap.sent > 50) {
+                        const now_ms: i64 = @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000_000));
+                        const last = ctx.last_tune_ns.load(.monotonic);
+                        const cooldown_ms: i64 = @intCast(ctx.throttle.target_rate / 2 + 1);
+                        if (now_ms - last > cooldown_ms) {
+                            if (ctx.last_tune_ns.cmpxchgStrong(last, now_ms, .monotonic, .monotonic) == null) {
+                                ctx.throttle_mutex.lock();
+                                if (snap.errors * 4 > snap.sent) {
+                                    ctx.throttle.adjustRate(ctx.original_rate / 2);
+                                } else if (snap.errors * 10 < snap.sent and ctx.throttle.target_rate < ctx.original_rate) {
+                                    ctx.throttle.adjustRate(ctx.original_rate);
+                                }
+                                ctx.throttle_mutex.unlock();
+                            }
+                        }
+                    }
+                }
                 const batch_val = blk: {
                     ctx.throttle_mutex.lock();
                     defer ctx.throttle_mutex.unlock();
@@ -1147,6 +1209,9 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
         wildcard_count: usize,
         resolver_idx: std.atomic.Value(u32),
         auto_bail: bool,
+        auto_tune: bool,
+        original_rate: u64,
+        last_tune_ns: std.atomic.Value(i64),
     };
 
     var dns_ctx = DnsWorkerCtx{
@@ -1166,6 +1231,9 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
         .wildcard_count = wildcard_count,
         .resolver_idx = std.atomic.Value(u32).init(0),
         .auto_bail = config.auto_bail,
+        .auto_tune = config.auto_tune,
+        .original_rate = config.rate,
+        .last_tune_ns = std.atomic.Value(i64).init(0),
     };
 
     const dnsWorkerFn = struct {
@@ -1188,11 +1256,27 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
             var id_counter: u16 = @truncate(@as(u64, @intCast(std.time.nanoTimestamp() & 0xFFFF)));
 
             while (!ctx.fuzz_stats.isDone()) {
-                if (ctx.auto_bail) {
+                if (ctx.auto_bail or ctx.auto_tune) {
                     const snap = ctx.fuzz_stats.snapshot();
-                    if (snap.sent > 100 and snap.errors * 4 > snap.sent) {
+                    if (ctx.auto_bail and snap.sent > 100 and snap.errors * 4 > snap.sent) {
                         ctx.fuzz_stats.markDone();
                         return;
+                    }
+                    if (ctx.auto_tune and ctx.original_rate > 0 and snap.sent > 50) {
+                        const now_ms: i64 = @intCast(@divTrunc(std.time.nanoTimestamp(), 1_000_000));
+                        const last = ctx.last_tune_ns.load(.monotonic);
+                        const cooldown_ms: i64 = @intCast(ctx.timeout_ms / 2);
+                        if (now_ms - last > cooldown_ms) {
+                            if (ctx.last_tune_ns.cmpxchgStrong(last, now_ms, .monotonic, .monotonic) == null) {
+                                ctx.throttle_mutex.lock();
+                                if (snap.errors * 4 > snap.sent) {
+                                    ctx.throttle.adjustRate(ctx.original_rate / 2);
+                                } else if (snap.errors * 10 < snap.sent and ctx.throttle.target_rate < ctx.original_rate) {
+                                    ctx.throttle.adjustRate(ctx.original_rate);
+                                }
+                                ctx.throttle_mutex.unlock();
+                            }
+                        }
                     }
                 }
                 const batch = blk: {
