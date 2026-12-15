@@ -176,10 +176,11 @@ pub const ProgressBar = struct {
     }
 
     fn barWidth() usize {
+        const MAX_BAR_WIDTH: usize = 30;
         const cols = getTermCols();
         const fixed_cols: usize = 68;
         if (cols <= fixed_cols + MIN_BAR_WIDTH) return MIN_BAR_WIDTH;
-        return cols - fixed_cols;
+        return @min(cols - fixed_cols, MAX_BAR_WIDTH);
     }
 
     fn getTermCols() usize {

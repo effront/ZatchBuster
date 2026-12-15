@@ -128,9 +128,9 @@ pub const OutputWriter = struct {
             .csv => try w.writeAll("domain,type,data,ttl,duration_ms\n"),
             .normal => {
                 if (self.color) {
-                    try w.writeAll("\x1b[1mDOMAIN                                   TYPE   DATA\x1b[0m\n");
+                    try w.writeAll("\x1b[1mDOMAIN                       TYPE   DATA\x1b[0m\n");
                 } else {
-                    try w.writeAll("DOMAIN                                   TYPE   DATA\n");
+                    try w.writeAll("DOMAIN                       TYPE   DATA\n");
                 }
             },
             .ndjson => {},
@@ -225,9 +225,9 @@ pub const OutputWriter = struct {
     fn writeDnsNormal(self: *OutputWriter, r: *const DnsResult) !void {
         const w = self.bw.writer();
         if (self.color) {
-            try w.print("\x1b[32m{s:<40}\x1b[0m [{s:<5}] {s}\n", .{ r.domain, r.record_type, r.record_data });
+            try w.print("\x1b[32m{s:<28}\x1b[0m [{s:<5}] {s}\n", .{ r.domain, r.record_type, r.record_data });
         } else {
-            try w.print("{s:<40} [{s:<5}] {s}\n", .{ r.domain, r.record_type, r.record_data });
+            try w.print("{s:<28} [{s:<5}] {s}\n", .{ r.domain, r.record_type, r.record_data });
         }
     }
 
