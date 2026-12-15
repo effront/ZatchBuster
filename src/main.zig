@@ -1165,10 +1165,9 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
 
     checkpoint_mod.installSignalHandler(&fuzz_stats);
 
-    // Wildcard detection
-    var wildcard_ips: [8][16]u8 = undefined;
-    var wildcard_ip_lens: [8]u8 = undefined;
-    var wildcard_ttls: [8]u32 = undefined;
+    // Wildcard detection (subnet-based: /16 for IPv4, /32 for IPv6)
+    var wildcard_prefixes: [8][20]u8 = undefined;
+    var wildcard_prefix_lens: [8]u8 = undefined;
     var wildcard_count: usize = 0;
 
     if (!config.no_calibrate) {
@@ -1180,12 +1179,11 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
             qtype,
             resolver_addrs[0],
             config.timeout_ms,
-            &wildcard_ips,
-            &wildcard_ip_lens,
-            &wildcard_ttls,
+            &wildcard_prefixes,
+            &wildcard_prefix_lens,
         );
         if (wildcard_count > 0 and !config.quiet and !config.silent) {
-            stderr.writeAll("  Wildcard detected! Filtering matching IP+TTL.\n\n") catch {};
+            stderr.writeAll("  Wildcard detected! Filtering matching subnet.\n\n") catch {};
         } else if (!config.quiet and !config.silent) {
             stderr.writeAll("  No wildcard detected.\n\n") catch {};
         }
@@ -1205,9 +1203,8 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
         qtype: dns_mod.QueryType,
         resolvers: []const std.net.Address,
         timeout_ms: u32,
-        wildcard_ips: *const [8][16]u8,
-        wildcard_ip_lens: *const [8]u8,
-        wildcard_ttls: *const [8]u32,
+        wildcard_prefixes: *const [8][20]u8,
+        wildcard_prefix_lens: *const [8]u8,
         wildcard_count: usize,
         resolver_idx: std.atomic.Value(u32),
         auto_bail: bool,
@@ -1227,9 +1224,8 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
         .qtype = qtype,
         .resolvers = resolver_addrs[0..resolver_count],
         .timeout_ms = config.timeout_ms,
-        .wildcard_ips = &wildcard_ips,
-        .wildcard_ip_lens = &wildcard_ip_lens,
-        .wildcard_ttls = &wildcard_ttls,
+        .wildcard_prefixes = &wildcard_prefixes,
+        .wildcard_prefix_lens = &wildcard_prefix_lens,
         .wildcard_count = wildcard_count,
         .resolver_idx = std.atomic.Value(u32).init(0),
         .auto_bail = config.auto_bail,
@@ -1361,8 +1357,8 @@ fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
 
                         var is_wildcard = false;
                         for (0..ctx.wildcard_count) |wi| {
-                            const wip = ctx.wildcard_ips[wi][0..ctx.wildcard_ip_lens[wi]];
-                            if (std.mem.eql(u8, data, wip) and rec.ttl == ctx.wildcard_ttls[wi]) {
+                            const wpfx = ctx.wildcard_prefixes[wi][0..ctx.wildcard_prefix_lens[wi]];
+                            if (std.mem.startsWith(u8, data, wpfx)) {
                                 is_wildcard = true;
                                 break;
                             }
@@ -1440,9 +1436,8 @@ fn detectWildcardDns(
     qtype: dns_mod.QueryType,
     resolver: std.net.Address,
     timeout_ms: u32,
-    out_ips: *[8][16]u8,
-    out_lens: *[8]u8,
-    out_ttls: *[8]u32,
+    out_prefixes: *[8][20]u8,
+    out_prefix_lens: *[8]u8,
 ) usize {
     const sock = posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0) catch return 0;
     defer posix.close(sock);
@@ -1454,7 +1449,7 @@ fn detectWildcardDns(
     posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
 
     const probes = [_][]const u8{ "xr4k9m2p7q", "z8b3n5w1y6", "j7f2h9d4s0", "m6t1v8c3a5" };
-    var ip_count: usize = 0;
+    var prefix_count: usize = 0;
 
     for (probes) |prefix| {
         var fqdn_buf: [512]u8 = undefined;
@@ -1472,23 +1467,48 @@ fn detectWildcardDns(
         if (resp.isNxDomain() or !resp.hasAnswers()) continue;
 
         for (resp.answerSlice()) |rec| {
-            if (ip_count >= 8) break;
+            if (prefix_count >= 8) break;
             const data = rec.dataSlice();
+            const net_prefix = extractNetPrefix(data) orelse continue;
+
             var dup = false;
-            for (0..ip_count) |ei| {
-                if (std.mem.eql(u8, out_ips[ei][0..out_lens[ei]], data) and out_ttls[ei] == rec.ttl) {
+            for (0..prefix_count) |ei| {
+                if (std.mem.eql(u8, out_prefixes[ei][0..out_prefix_lens[ei]], net_prefix)) {
                     dup = true;
                     break;
                 }
             }
-            if (!dup and data.len <= 16) {
-                @memcpy(out_ips[ip_count][0..data.len], data);
-                out_lens[ip_count] = @intCast(data.len);
-                out_ttls[ip_count] = rec.ttl;
-                ip_count += 1;
+            if (!dup) {
+                @memcpy(out_prefixes[prefix_count][0..net_prefix.len], net_prefix);
+                out_prefix_lens[prefix_count] = @intCast(net_prefix.len);
+                prefix_count += 1;
             }
         }
     }
 
-    return ip_count;
+    return prefix_count;
+}
+
+/// Extract /16 network prefix from formatted IP string.
+/// "216.150.16.193" -> "216.150." | "2001:db8:1:2:..." -> "2001:db8:"
+fn extractNetPrefix(ip: []const u8) ?[]const u8 {
+    // IPv4: find second dot -> prefix is "X.Y."
+    if (ip.len > 0 and ip[0] >= '0' and ip[0] <= '9') {
+        var dots: usize = 0;
+        for (ip, 0..) |c, i| {
+            if (c == '.') {
+                dots += 1;
+                if (dots == 2) return ip[0 .. i + 1];
+            }
+        }
+    }
+    // IPv6: find second colon -> prefix is "X:Y:"
+    var colons: usize = 0;
+    for (ip, 0..) |c, i| {
+        if (c == ':') {
+            colons += 1;
+            if (colons == 2) return ip[0 .. i + 1];
+        }
+    }
+    return null;
 }
