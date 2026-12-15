@@ -38,6 +38,7 @@ pub fn build(b: *std.Build) void {
         "src/vhost.zig",
         "src/modes/fuzz.zig",
         "src/net/tls.zig",
+        "src/net/dns.zig",
     };
 
     for (test_sources) |src| {
