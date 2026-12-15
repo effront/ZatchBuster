@@ -6,6 +6,14 @@ const Allocator = std.mem.Allocator;
 
 pub const OutputFormat = enum { normal, json, ndjson, csv };
 
+pub const DnsResult = struct {
+    domain: []const u8,
+    record_type: []const u8,
+    record_data: []const u8,
+    ttl: u32,
+    duration_ns: u64,
+};
+
 pub const FuzzSnapshot = struct {
     requests_sent: u64 = 0,
     matches_found: u64 = 0,
@@ -104,6 +112,31 @@ pub const OutputWriter = struct {
         if (self.owns_file) self.file.close();
     }
 
+    pub fn writeDnsResult(self: *OutputWriter, r: *const DnsResult) !void {
+        switch (self.format) {
+            .normal => try self.writeDnsNormal(r),
+            .json => try self.writeDnsJson(r),
+            .ndjson => try self.writeDnsNdjson(r),
+            .csv => try self.writeDnsCsv(r),
+        }
+    }
+
+    pub fn writeDnsHeader(self: *OutputWriter) !void {
+        const w = self.bw.writer();
+        switch (self.format) {
+            .json => try w.writeAll("[\n"),
+            .csv => try w.writeAll("domain,type,data,ttl,duration_ms\n"),
+            .normal => {
+                if (self.color) {
+                    try w.writeAll("\x1b[1mDOMAIN                                   TYPE   DATA\x1b[0m\n");
+                } else {
+                    try w.writeAll("DOMAIN                                   TYPE   DATA\n");
+                }
+            },
+            .ndjson => {},
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Format-specific writers
     // -----------------------------------------------------------------------
@@ -187,6 +220,49 @@ pub const OutputWriter = struct {
         try w.writeByte(',');
         try writeCsvField(w, r.redirect_url);
         try w.print(",{d}\n", .{r.duration_ns / std.time.ns_per_ms});
+    }
+
+    fn writeDnsNormal(self: *OutputWriter, r: *const DnsResult) !void {
+        const w = self.bw.writer();
+        if (self.color) {
+            try w.print("\x1b[32m{s:<40}\x1b[0m [{s:<5}] {s}\n", .{ r.domain, r.record_type, r.record_data });
+        } else {
+            try w.print("{s:<40} [{s:<5}] {s}\n", .{ r.domain, r.record_type, r.record_data });
+        }
+    }
+
+    fn writeDnsJson(self: *OutputWriter, r: *const DnsResult) !void {
+        const w = self.bw.writer();
+        if (!self.first_json) try w.writeAll(",\n");
+        self.first_json = false;
+        try w.writeAll("  {\"domain\":\"");
+        writeJsonEscaped(w, r.domain);
+        try w.writeAll("\",\"type\":\"");
+        writeJsonEscaped(w, r.record_type);
+        try w.writeAll("\",\"data\":\"");
+        writeJsonEscaped(w, r.record_data);
+        try w.print("\",\"ttl\":{d},\"duration_ms\":{d}}}", .{ r.ttl, r.duration_ns / std.time.ns_per_ms });
+    }
+
+    fn writeDnsNdjson(self: *OutputWriter, r: *const DnsResult) !void {
+        const w = self.bw.writer();
+        try w.writeAll("{\"domain\":\"");
+        writeJsonEscaped(w, r.domain);
+        try w.writeAll("\",\"type\":\"");
+        writeJsonEscaped(w, r.record_type);
+        try w.writeAll("\",\"data\":\"");
+        writeJsonEscaped(w, r.record_data);
+        try w.print("\",\"ttl\":{d},\"duration_ms\":{d}}}\n", .{ r.ttl, r.duration_ns / std.time.ns_per_ms });
+    }
+
+    fn writeDnsCsv(self: *OutputWriter, r: *const DnsResult) !void {
+        const w = self.bw.writer();
+        try writeCsvField(w, r.domain);
+        try w.writeByte(',');
+        try writeCsvField(w, r.record_type);
+        try w.writeByte(',');
+        try writeCsvField(w, r.record_data);
+        try w.print(",{d},{d}\n", .{ r.ttl, r.duration_ns / std.time.ns_per_ms });
     }
 };
 

@@ -13,8 +13,10 @@ const checkpoint_mod = @import("checkpoint.zig");
 const recursion_mod = @import("recursion.zig");
 const vhost_mod = @import("vhost.zig");
 const fuzz_mod = @import("modes/fuzz.zig");
+const dns_mod = @import("net/dns.zig");
 
 const Allocator = std.mem.Allocator;
+const posix = std.posix;
 
 const UrlParts = struct {
     scheme: []const u8,
@@ -428,10 +430,7 @@ pub fn main() !void {
         .dir => try runDirMode(allocator, &config),
         .vhost => try runVHostMode(allocator, &config),
         .fuzz => try runFuzzMode(allocator, &config),
-        else => {
-            stderr.print("error: mode '{s}' not yet implemented\n", .{@tagName(config.mode)}) catch {};
-            std.process.exit(1);
-        },
+        .dns => try runDnsMode(allocator, &config),
     }
 }
 
@@ -1027,4 +1026,366 @@ fn runFuzzMode(allocator: Allocator, config: *cli.Config) !void {
     }
 
     try runDirMode(allocator, config);
+}
+
+fn runDnsMode(allocator: Allocator, config: *cli.Config) !void {
+    const stderr = std.io.getStdErr().writer();
+
+    const qtype = dns_mod.QueryType.fromStr(config.dns_type) orelse {
+        stderr.print("error: unsupported DNS type '{s}' (use A, AAAA, CNAME, TXT)\n", .{config.dns_type}) catch {};
+        std.process.exit(1);
+    };
+
+    var wl = wordlist_mod.Wordlist.init(allocator, config.wordlist_path, &.{}) catch {
+        stderr.writeAll("error: failed to load wordlist\n") catch {};
+        std.process.exit(1);
+    };
+    defer wl.deinit();
+
+    if (config.shuffle) wl.enableShuffle(config.seed);
+    if (config.shard_total > 1) wl.enableShard(config.shard_id, config.shard_total);
+
+    const total = wl.totalRequests();
+    if (!config.quiet and !config.silent) {
+        cli.printConfigSummary(config, stderr);
+        stderr.print("  Domain: {s}\n", .{config.domain}) catch {};
+        stderr.print("  Resolvers: {s}\n", .{config.resolvers}) catch {};
+        stderr.print("  Record type: {s}\n", .{qtype.name()}) catch {};
+        stderr.print("  Requests: {d}\n\n", .{total}) catch {};
+    }
+
+    // Parse resolvers
+    var resolver_addrs: [32]std.net.Address = undefined;
+    var resolver_count: usize = 0;
+    {
+        var rest: []const u8 = config.resolvers;
+        while (rest.len > 0 and resolver_count < 32) {
+            const comma = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+            const ip = std.mem.trim(u8, rest[0..comma], " ");
+            if (ip.len > 0) {
+                resolver_addrs[resolver_count] = std.net.Address.resolveIp(ip, 53) catch {
+                    stderr.print("warning: invalid resolver '{s}', skipping\n", .{ip}) catch {};
+                    rest = if (comma < rest.len) rest[comma + 1 ..] else &.{};
+                    continue;
+                };
+                resolver_count += 1;
+            }
+            rest = if (comma < rest.len) rest[comma + 1 ..] else &.{};
+        }
+    }
+    if (resolver_count == 0) {
+        stderr.writeAll("error: no valid resolvers configured\n") catch {};
+        std.process.exit(1);
+    }
+
+    var out_writer = output_mod.OutputWriter.init(
+        allocator,
+        config.output_path,
+        switch (config.output_format) {
+            .normal => .normal,
+            .json => .json,
+            .ndjson => .ndjson,
+            .csv => .csv,
+        },
+    ) catch {
+        stderr.writeAll("error: failed to open output file\n") catch {};
+        std.process.exit(1);
+    };
+    defer out_writer.deinit();
+    try out_writer.writeDnsHeader();
+
+    var fuzz_stats = stats_mod.FuzzStats.init(total);
+    var throttle = throttle_mod.Throttle.init(config.rate);
+    var output_mutex = std.Thread.Mutex{};
+    var throttle_mutex = std.Thread.Mutex{};
+
+    checkpoint_mod.installSignalHandler(&fuzz_stats);
+
+    // Wildcard detection
+    var wildcard_ips: [8][16]u8 = undefined;
+    var wildcard_ip_lens: [8]u8 = undefined;
+    var wildcard_ttls: [8]u32 = undefined;
+    var wildcard_count: usize = 0;
+
+    if (!config.no_calibrate) {
+        if (!config.quiet and !config.silent) {
+            stderr.writeAll("  Detecting wildcard DNS...\n") catch {};
+        }
+        wildcard_count = detectWildcardDns(
+            config.domain,
+            qtype,
+            resolver_addrs[0],
+            config.timeout_ms,
+            &wildcard_ips,
+            &wildcard_ip_lens,
+            &wildcard_ttls,
+        );
+        if (wildcard_count > 0 and !config.quiet and !config.silent) {
+            stderr.writeAll("  Wildcard detected! Filtering matching IP+TTL.\n\n") catch {};
+        } else if (!config.quiet and !config.silent) {
+            stderr.writeAll("  No wildcard detected.\n\n") catch {};
+        }
+    }
+
+    var progress_bar = progress_mod.ProgressBar.init(&fuzz_stats, config.quiet or config.silent);
+    _ = progress_bar.start() catch {};
+
+    const DnsWorkerCtx = struct {
+        wl: *wordlist_mod.Wordlist,
+        fuzz_stats: *stats_mod.FuzzStats,
+        throttle: *throttle_mod.Throttle,
+        output_writer: *output_mod.OutputWriter,
+        output_mutex: *std.Thread.Mutex,
+        throttle_mutex: *std.Thread.Mutex,
+        domain: []const u8,
+        qtype: dns_mod.QueryType,
+        resolvers: []const std.net.Address,
+        timeout_ms: u32,
+        wildcard_ips: *const [8][16]u8,
+        wildcard_ip_lens: *const [8]u8,
+        wildcard_ttls: *const [8]u32,
+        wildcard_count: usize,
+        resolver_idx: std.atomic.Value(u32),
+        auto_bail: bool,
+    };
+
+    var dns_ctx = DnsWorkerCtx{
+        .wl = &wl,
+        .fuzz_stats = &fuzz_stats,
+        .throttle = &throttle,
+        .output_writer = &out_writer,
+        .output_mutex = &output_mutex,
+        .throttle_mutex = &throttle_mutex,
+        .domain = config.domain,
+        .qtype = qtype,
+        .resolvers = resolver_addrs[0..resolver_count],
+        .timeout_ms = config.timeout_ms,
+        .wildcard_ips = &wildcard_ips,
+        .wildcard_ip_lens = &wildcard_ip_lens,
+        .wildcard_ttls = &wildcard_ttls,
+        .wildcard_count = wildcard_count,
+        .resolver_idx = std.atomic.Value(u32).init(0),
+        .auto_bail = config.auto_bail,
+    };
+
+    const dnsWorkerFn = struct {
+        fn run(ctx: *DnsWorkerCtx) void {
+            const sock = posix.socket(
+                posix.AF.INET,
+                posix.SOCK.DGRAM | posix.SOCK.CLOEXEC,
+                0,
+            ) catch return;
+            defer posix.close(sock);
+
+            const tv = posix.timeval{
+                .sec = @intCast(ctx.timeout_ms / 1000),
+                .usec = @intCast(@as(u32, ctx.timeout_ms % 1000) * 1000),
+            };
+            posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+
+            var fqdn_buf: [512]u8 = undefined;
+            var resp_buf: [512]u8 = undefined;
+            var id_counter: u16 = @truncate(@as(u64, @intCast(std.time.nanoTimestamp() & 0xFFFF)));
+
+            while (!ctx.fuzz_stats.isDone()) {
+                if (ctx.auto_bail) {
+                    const snap = ctx.fuzz_stats.snapshot();
+                    if (snap.sent > 100 and snap.errors * 4 > snap.sent) {
+                        ctx.fuzz_stats.markDone();
+                        return;
+                    }
+                }
+                const batch = blk: {
+                    ctx.throttle_mutex.lock();
+                    defer ctx.throttle_mutex.unlock();
+                    break :blk ctx.throttle.nextBatch();
+                };
+                var i: u64 = 0;
+                while (i < batch.count) : (i += 1) {
+                    const entry = ctx.wl.nextWord() orelse return;
+                    const word = entry.word;
+
+                    // Build FQDN: word.domain
+                    if (word.len + 1 + ctx.domain.len >= fqdn_buf.len) continue;
+                    @memcpy(fqdn_buf[0..word.len], word);
+                    fqdn_buf[word.len] = '.';
+                    @memcpy(fqdn_buf[word.len + 1 ..][0..ctx.domain.len], ctx.domain);
+                    const fqdn = fqdn_buf[0 .. word.len + 1 + ctx.domain.len];
+
+                    id_counter +%= 1;
+                    const rid = id_counter;
+
+                    // Round-robin resolver
+                    const ridx = ctx.resolver_idx.fetchAdd(1, .monotonic) % @as(u32, @intCast(ctx.resolvers.len));
+                    const resolver = ctx.resolvers[ridx];
+
+                    const start_ns = std.time.nanoTimestamp();
+                    ctx.fuzz_stats.addSent(1);
+
+                    const resp = resp_blk: {
+                        _ = dns_mod.sendQuery(sock, resolver, fqdn, ctx.qtype, rid) catch {
+                            ctx.fuzz_stats.addError();
+                            continue;
+                        };
+                        break :resp_blk dns_mod.recvResponse(sock, &resp_buf) catch {
+                            if (ctx.resolvers.len > 1) {
+                                const ridx2 = ctx.resolver_idx.fetchAdd(1, .monotonic) % @as(u32, @intCast(ctx.resolvers.len));
+                                _ = dns_mod.sendQuery(sock, ctx.resolvers[ridx2], fqdn, ctx.qtype, rid) catch {
+                                    ctx.fuzz_stats.addError();
+                                    continue;
+                                };
+                                break :resp_blk dns_mod.recvResponse(sock, &resp_buf) catch {
+                                    ctx.fuzz_stats.addError();
+                                    continue;
+                                };
+                            }
+                            ctx.fuzz_stats.addError();
+                            continue;
+                        };
+                    };
+
+                    const end_ns = std.time.nanoTimestamp();
+                    const duration_ns: u64 = @intCast(@max(end_ns - start_ns, 0));
+                    ctx.fuzz_stats.addRecv(1);
+
+                    if (resp.isNxDomain() or !resp.hasAnswers()) {
+                        ctx.fuzz_stats.addFiltered();
+                        continue;
+                    }
+
+                    // Check wildcard filter (IP + TTL match)
+                    for (resp.answerSlice()) |rec| {
+                        const data = rec.dataSlice();
+                        var is_wildcard = false;
+                        for (0..ctx.wildcard_count) |wi| {
+                            const wip = ctx.wildcard_ips[wi][0..ctx.wildcard_ip_lens[wi]];
+                            if (std.mem.eql(u8, data, wip) and rec.ttl == ctx.wildcard_ttls[wi]) {
+                                is_wildcard = true;
+                                break;
+                            }
+                        }
+                        if (is_wildcard) continue;
+
+                        const rtype_name = (dns_mod.QueryType.fromStr(
+                            if (rec.rtype == 1) "A" else if (rec.rtype == 28) "AAAA" else if (rec.rtype == 5) "CNAME" else if (rec.rtype == 16) "TXT" else "?",
+                        ) orelse dns_mod.QueryType.A).name();
+
+                        ctx.fuzz_stats.addMatch();
+                        const result = output_mod.DnsResult{
+                            .domain = fqdn,
+                            .record_type = rtype_name,
+                            .record_data = data,
+                            .ttl = rec.ttl,
+                            .duration_ns = duration_ns,
+                        };
+                        ctx.output_mutex.lock();
+                        ctx.output_writer.writeDnsResult(&result) catch {};
+                        ctx.output_writer.flush() catch {};
+                        ctx.output_mutex.unlock();
+                    }
+                }
+                if (batch.sleep_ns > 0) std.time.sleep(batch.sleep_ns);
+            }
+        }
+    }.run;
+
+    var threads: [256]std.Thread = undefined;
+    const thread_count: usize = @min(config.threads, 256);
+
+    for (0..thread_count) |ti| {
+        threads[ti] = std.Thread.spawn(.{}, dnsWorkerFn, .{&dns_ctx}) catch break;
+    }
+    for (0..thread_count) |ti| {
+        threads[ti].join();
+    }
+
+    const interrupted = fuzz_stats.isDone();
+    fuzz_stats.markDone();
+    progress_bar.stop();
+
+    if (interrupted) {
+        var checkpoint = checkpoint_mod.Checkpoint.init(allocator, config.resume_path, &fuzz_stats);
+        checkpoint.save(.{
+            .url = config.domain,
+            .wordlist_path = config.wordlist_path,
+            .mode = "dns",
+            .wordlist_offset = wl.currentOffset(),
+            .requests_sent = fuzz_stats.snapshot().sent,
+            .matches_found = fuzz_stats.snapshot().matches,
+            .errors = fuzz_stats.snapshot().errors,
+            .extensions = &.{},
+            .timestamp = std.time.timestamp(),
+        }) catch {};
+        if (!config.quiet and !config.silent) {
+            stderr.print("\n  Interrupted! Resume with --resume\n", .{}) catch {};
+        }
+    }
+
+    const snap = fuzz_stats.snapshot();
+    try out_writer.writeFooter(.{
+        .requests_sent = snap.sent,
+        .matches_found = snap.matches,
+        .filtered = snap.filtered,
+        .errors = snap.errors,
+        .duration_ms = @intFromFloat(snap.elapsed_secs * 1000.0),
+    });
+    try out_writer.flush();
+}
+
+fn detectWildcardDns(
+    domain: []const u8,
+    qtype: dns_mod.QueryType,
+    resolver: std.net.Address,
+    timeout_ms: u32,
+    out_ips: *[8][16]u8,
+    out_lens: *[8]u8,
+    out_ttls: *[8]u32,
+) usize {
+    const sock = posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0) catch return 0;
+    defer posix.close(sock);
+
+    const tv = posix.timeval{
+        .sec = @intCast(timeout_ms / 1000),
+        .usec = @intCast(@as(u32, timeout_ms % 1000) * 1000),
+    };
+    posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+
+    const probes = [_][]const u8{ "xr4k9m2p7q", "z8b3n5w1y6", "j7f2h9d4s0", "m6t1v8c3a5" };
+    var ip_count: usize = 0;
+
+    for (probes) |prefix| {
+        var fqdn_buf: [512]u8 = undefined;
+        if (prefix.len + 1 + domain.len >= fqdn_buf.len) continue;
+        @memcpy(fqdn_buf[0..prefix.len], prefix);
+        fqdn_buf[prefix.len] = '.';
+        @memcpy(fqdn_buf[prefix.len + 1 ..][0..domain.len], domain);
+        const fqdn = fqdn_buf[0 .. prefix.len + 1 + domain.len];
+
+        _ = dns_mod.sendQuery(sock, resolver, fqdn, qtype, 0xFFFE) catch continue;
+
+        var resp_buf: [512]u8 = undefined;
+        const resp = dns_mod.recvResponse(sock, &resp_buf) catch continue;
+
+        if (resp.isNxDomain() or !resp.hasAnswers()) continue;
+
+        for (resp.answerSlice()) |rec| {
+            if (ip_count >= 8) break;
+            const data = rec.dataSlice();
+            var dup = false;
+            for (0..ip_count) |ei| {
+                if (std.mem.eql(u8, out_ips[ei][0..out_lens[ei]], data) and out_ttls[ei] == rec.ttl) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and data.len <= 16) {
+                @memcpy(out_ips[ip_count][0..data.len], data);
+                out_lens[ip_count] = @intCast(data.len);
+                out_ttls[ip_count] = rec.ttl;
+                ip_count += 1;
+            }
+        }
+    }
+
+    return ip_count;
 }
