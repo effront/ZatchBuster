@@ -64,13 +64,13 @@
 |  [x] fuzz            -- Generic FUZZ keyword in URL, headers, or body     |
 |                                                                           |
 |  DNS ENUMERATION                                                          |
-|  [ ] dns             -- Raw UDP packet engine (RFC 1035, no getaddrinfo)  |
-|  [ ] records         -- Native A, AAAA, CNAME, TXT record resolution      |
-|  [ ] multi-resolver  -- Round-robin across custom DNS resolver pools      |
+|  [x] dns             -- Raw UDP packet engine (RFC 1035, no getaddrinfo)  |
+|  [x] records         -- Native A, AAAA, CNAME, TXT record resolution      |
+|  [x] multi-resolver  -- Round-robin across custom DNS resolver pools      |
 |                                                                           |
 |  FILTERING & CALIBRATION                                                  |
 |  [x] auto-calibrate  -- Pre-flight random probes to block Soft-404s       |
-|  [ ] wildcard-dns    -- Automatic detection & suppression of wildcard IPs |
+|  [x] wildcard-dns    -- Automatic detection & suppression of wildcard IPs |
 |  [x] matchers/filters-- Status (-mc/-fc), Size (-ms/-fs), Words, Lines    |
 +---------------------------------------------------------------------------+
 ```
@@ -171,8 +171,8 @@ zb dir -u https://target.com -w raft-medium.txt -r --depth 3
 # Virtual Host enumeration (reusing Keep-Alive connections)
 zb vhost -u https://10.10.10.1 -H "Host: FUZZ.target.com" -w subdomains.txt
 
-# Raw UDP DNS subdomain brute-force
-zb dns -d target.com -w subdomains-top1m.txt --resolvers 1.1.1.1,8.8.8.8
+# Raw UDP DNS subdomain brute-force with 3 resolvers
+zb dns -d target.com -w subdomains-top1m.txt -t 20 --resolvers 1.1.1.1,8.8.8.8,9.9.9.9
 
 # Generic API fuzzing (POST JSON body)
 zb fuzz -u https://api.target.com/v1/login -X POST \
@@ -180,28 +180,90 @@ zb fuzz -u https://api.target.com/v1/login -X POST \
   -d '{"username":"admin","code":"FUZZ"}' -w pins.txt -fc 401
 ```
 
-### Sample output
+### Sample output - Dir mode
 
 ```
-$ zb dir -u https://target.com -w common.txt -x php,json -sC
+$ zb dir -u http://target.local -w common.txt -t 10
 
-  ZatchBuster 0.1.0 - Web, DNS & VHost Fuzzer
-  Target: https://target.com
-  Mode: DIR (extensions: php, json)
-  Wordlist: common.txt (4,723 words x 3 = 14,169 requests)
-  Calibration: Soft-404 baseline locked (status: 200, size: 1420B)
-  Engine: io_uring + HTTP/1.1 Keep-Alive
+  ███████╗██████╗
+  ╚══███╔╝██╔══██╗         ZatchBuster v0.4.0
+    ███╔╝ ██████╔╝
+   ███╔╝  ██╔══██╗
+  ███████╗██████╔╝
+  ╚══════╝╚═════╝
 
-100% ██████████████████████████████ 12.4K rps ETA: 0s | req:14169 ok:4 err:0
+  Target: http://target.local
+  Mode: dir
+  Wordlist: common.txt
+  Threads: 10
+  Requests: 4752
 
-STATUS   SIZE     WORDS   LINES   PATH
-200      4821B    612     148     /index.php [title: Dashboard - Portal]
-301      162B     5       7       /admin -> /admin/login
-200      2190B    184     42      /api/v1/swagger.json [openapi: Core API v2]
-403      548B     32      14      /.env.bak
-200      8910B    940     210     /assets/app.js [js-endpoints: 6 found]
+  Calibrating soft-404 detection...
+  Wildcard detected! Soft-404 filter active.
 
-Completed: 5 matches in 1.14s
+STATUS  SIZE       WORDS   LINES   PATH
+403     146        9       8       http://target.local/.env
+403     146        9       8       http://target.local/.git
+403     146        9       8       http://target.local/.git/HEAD
+403     146        9       8       http://target.local/.htaccess
+403     146        9       8       http://target.local/.htpasswd
+200     1166       36      13      http://target.local/favicon.ico
+
+ 100% ████████████████████████ 60 rps ETA: 0s | req:4752 match:48 err:0
+
+Completed: 48 matches in 79230ms (4752 requests, 0 errors)
+```
+
+### Sample output - DNS mode
+
+```
+$ zb dns -d target.gg -w subdomains-top5000.txt -t 20 --resolvers 1.1.1.1,8.8.8.8,9.9.9.9
+
+  ███████╗██████╗
+  ╚══███╔╝██╔══██╗         ZatchBuster v0.4.0
+    ███╔╝ ██████╔╝
+   ███╔╝  ██╔══██╗
+  ███████╗██████╔╝
+  ╚══════╝╚═════╝
+
+  Target: target.gg
+  Mode: dns
+  Domain: target.gg
+  Resolvers: 1.1.1.1,8.8.8.8,9.9.9.9
+  Record type: A
+  Requests: 5000
+
+  Detecting wildcard DNS...
+  No wildcard detected.
+
+DOMAIN                                   TYPE   DATA
+www.target.gg                            [A    ] 172.67.xxx.xxx
+www.target.gg                            [A    ] 104.21.xxx.xxx
+api.target.gg                            [A    ] 172.67.xxx.xxx
+api.target.gg                            [A    ] 104.21.xxx.xxx
+docs.target.gg                           [A    ] 172.67.xxx.xxx
+docs.target.gg                           [A    ] 104.21.xxx.xxx
+status.target.gg                         [A    ] 172.67.xxx.xxx
+status.target.gg                         [A    ] 104.21.xxx.xxx
+monitoring.target.gg                     [A    ] 172.67.xxx.xxx
+monitoring.target.gg                     [A    ] 104.21.xxx.xxx
+kibana.target.gg                         [A    ] 104.21.xxx.xxx
+kibana.target.gg                         [A    ] 172.67.xxx.xxx
+elastic.target.gg                        [A    ] 172.67.xxx.xxx
+elastic.target.gg                        [A    ] 104.21.xxx.xxx
+
+Completed: 15 matches in 35891ms (5000 requests, 0 errors)
+```
+
+### Sample output - DNS JSON
+
+```json
+[
+  {"domain":"www.target.gg","type":"A","data":"172.67.xxx.xxx","ttl":259,"duration_ms":130},
+  {"domain":"api.target.gg","type":"A","data":"172.67.xxx.xxx","ttl":260,"duration_ms":129},
+  {"domain":"docs.target.gg","type":"A","data":"172.67.xxx.xxx","ttl":259,"duration_ms":121},
+  {"domain":"status.target.gg","type":"A","data":"172.67.xxx.xxx","ttl":300,"duration_ms":127}
+]
 ```
 
 ### Cross-compile
@@ -307,14 +369,18 @@ ZatchBuster/
 │   ├── stats.zig             # Lock-free atomic counters + snapshot
 │   ├── progress.zig          # ANSI progress bar on dedicated UI thread
 │   ├── output.zig            # Writers: Normal, JSON, NDJSON, CSV
-│   ├── calibrator.zig        # Pre-flight Soft-404 & Wildcard DNS detector (planned)
-│   ├── recursion.zig         # Lock-free directory recursion queue (planned)
+│   ├── calibrator.zig        # Pre-flight Soft-404 & Wildcard DNS detector
+│   ├── recursion.zig         # Lock-free directory recursion queue
+│   ├── checkpoint.zig        # Ctrl+C signal handler + JSON resume state
+│   ├── vhost.zig             # VHost header builder + baseline comparator
+│   ├── modes/
+│   │   └── fuzz.zig          # FUZZ keyword detection & template replacement
 │   ├── net/
 │   │   ├── http_engine.zig   # HTTP/1.1 template patcher & response parser
-│   │   ├── pool.zig          # TCP connection pool with O(1) LIFO alloc
-│   │   ├── uring_pool.zig    # io_uring connection & UDP slot pool (planned)
-│   │   ├── tls_client.zig    # Native Zig TLS wrapper (planned)
-│   │   └── dns_engine.zig    # Raw UDP DNS packet builder & parser (planned)
+│   │   ├── pool.zig          # TCP/TLS connection pool with O(1) LIFO alloc
+│   │   ├── tls.zig           # Native Zig TLS (std.crypto.tls) wrapper
+│   │   ├── dns.zig           # Raw UDP DNS RFC 1035 builder, parser, resolver
+│   │   └── uring_pool.zig    # io_uring SQE ring upgrade (planned)
 │   ├── filters/
 │   │   └── matcher.zig       # Match/filter pipeline (status, size, words, lines)
 │   └── plugins/
@@ -377,6 +443,7 @@ RECURSION & CALIBRATION:
   -r / --recursive        Enable recursive directory scanning
   --depth <n>             Maximum recursion depth (default: 3)
   --no-calibrate          Disable automatic Soft-404 / Wildcard DNS calibration
+  --discover-backup       Probe backup extensions on hits (.bak, .old, .swp)
 
 FILTERS & MATCHERS:
   -mc <codes>             Match HTTP status codes (default: 200,204,301,302,307,401,403)
@@ -389,11 +456,13 @@ DNS OPTIONS:
   --resolvers <ips>       Comma-separated DNS resolvers (default: 1.1.1.1,8.8.8.8)
   --dns-type <type>       Query type: A, AAAA, CNAME, TXT (default: A)
 
-DETECTION & EVASION:
-  -sC                     Enable comptime response extractors (title, JS routes, secrets)
-  --shuffle               Permute wordlist order on-the-fly via BlackRock cipher
-  --rate <rps>            Max requests per second (WAF evasion)
+PERFORMANCE & EVASION:
   -t <threads>            Worker thread count (default: CPU cores)
+  --rate <rps>            Max requests per second (WAF evasion)
+  --auto-tune             Auto-adjust rate based on error ratio
+  --auto-bail             Stop scan when error ratio exceeds 25%
+  --shuffle               Permute wordlist order on-the-fly via BlackRock cipher
+  -sC                     Enable comptime response extractors (title, JS routes, secrets)
 
 OUTPUT & DISTRIBUTED:
   -o <file>               Output file path
@@ -476,9 +545,9 @@ zig fmt src/ build.zig
 |   3   |  Modes: VHost enumeration, generic FUZZ  |  DONE    |
 |       |  keyword (headers/POST), native Zig TLS  |  v0.3.0  |
 +-------+------------------------------------------+----------+
-|   4   |  DNS & Scale: Raw UDP DNS engine (RFC    |  PLAN    |
-|       |  1035), wildcard DNS auto-filter,        |  v0.4.0  |
-|       |  io_uring SQE ring, --proxy support      |          |
+|   4   |  DNS & Scale: Raw UDP DNS engine (RFC    |  DONE    |
+|       |  1035), wildcard DNS auto-filter (IP+    |  v0.4.0  |
+|       |  TTL), auto-tune, auto-bail, checkpoint  |          |
 +-------+------------------------------------------+----------+
 |   5   |  Plugins: Comptime response extractors   |  PLAN    |
 |       |  (JS endpoints, secrets, tech detect),   |  v0.5.0  |
